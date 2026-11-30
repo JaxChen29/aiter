@@ -121,23 +121,25 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, ch
     }
     bf16x8_t q_frag[T::QK_STEPS], do_frag[16];
     float delta = 0.f;
-    const long row = (long)token * num_heads + (head_valid ? head : 0);
+    const int head_row = head_valid ? head : 0;
     // Q of heads >= H loads zeros (buffer OOB: no memory access), so every MFMA of a padding head
     // has a zero operand: less power, so a higher clock under the power cap.  Their P / dS are
     // forced to zero anyway.
-    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * num_heads * T::QK_DIM,
-                               (unsigned)(num_heads * T::QK_DIM * 2));
-    const int q_os = head_valid ? head * T::QK_DIM + 8 * lane_g : 0x40000000;
+    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * kargs.q_token_stride,
+                               (unsigned)(((num_heads - 1) * kargs.q_head_stride + T::QK_DIM) * 2));
+    const int q_os = head_valid ? head * kargs.q_head_stride + 8 * lane_g : 0x40000000;
     auto q_load = [&](int c) { return g_q.template load<8>(q_os + 8 * c); };
     // prologue order: mask idx, LSE, dO / O, Q loads; dQ zeroing while they fly; masks; delta
     float lse;
     {
-        const bf16x8_t* qp =
-            reinterpret_cast<const bf16x8_t*>(kargs.ptr_q + row * T::QK_DIM) + lane_g;
         const bf16x8_t* dp =
-            reinterpret_cast<const bf16x8_t*>(kargs.ptr_do + row * T::V_DIM) + lane_g;
+            reinterpret_cast<const bf16x8_t*>(kargs.ptr_do + (long)token * kargs.do_token_stride +
+                                              head_row * kargs.do_head_stride) +
+            lane_g;
         const bf16x8_t* op =
-            reinterpret_cast<const bf16x8_t*>(kargs.ptr_o + row * T::V_DIM) + lane_g;
+            reinterpret_cast<const bf16x8_t*>(kargs.ptr_o + (long)token * kargs.o_token_stride +
+                                              head_row * kargs.o_head_stride) +
+            lane_g;
         bf16x8_t dv[16], ov[16];
         constexpr int NIDX = T::TOPK_MAX / 256;
         int slots[NIDX];
@@ -145,11 +147,15 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, ch
         for (int k = 0; k < NIDX; ++k)
             slots[k] = indices[min(opus::thread_id_x() + 256 * k, topk - 1)];
         if constexpr (!PADW) {
-            lse = kargs.ptr_lse[row];
+            lse = kargs.ptr_lse[(long)token * kargs.lse_token_stride +
+                                (long)head_row * kargs.lse_head_stride];
             static_for<16>([&](auto c) {
                 dv[decltype(c)::value] = dp[4 * decltype(c)::value];
                 ov[decltype(c)::value] = op[4 * decltype(c)::value];
             });
+            // dO / O issue before Q (VMEM completes in issue order), so that delta waits for them
+            // only
+            __builtin_amdgcn_sched_barrier(0);
             static_for<T::QK_STEPS>([&](auto c) {
                 q_frag[decltype(c)::value] =
                     regs::template pin_q<decltype(c)::value>(q_load(4 * decltype(c)::value));

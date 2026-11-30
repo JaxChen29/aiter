@@ -5,6 +5,9 @@
 // and ctypes can both call them.  Device addresses and the HIP stream are passed as int64.  Every
 // launch returns a hipError_t, or one of the negative codes below for a call the kernels do not
 // take, 0 on success.  qk_dim: the Q/K width, 576 or 512; one module holds the kernels of both.
+// Strides are in elements.  q / o / do: the last dimension is contiguous and a token's heads fit
+// 32-bit buffer offsets, (H - 1) * head_stride + width <= 2^30; the other tensors are dense, except
+// lse (any strides) and the fp32 dkv rows (dkv_stride >= qk_dim).
 #pragma once
 #include <cstdint>
 
@@ -13,7 +16,7 @@ enum {
     SPARSE_MLA_BWD_ERR_TOPK = -2,    // dq: top-k > 2048 or not a multiple of 64
     // H outside 1..128, T < 1, or a CSR shape the transposition does not take
     SPARSE_MLA_BWD_ERR_SHAPE = -3,
-    SPARSE_MLA_BWD_ERR_ARGS = -4,     // dkv_reduce: missing dkv / ws
+    SPARSE_MLA_BWD_ERR_ARGS = -4,     // dkv_reduce: missing dkv / ws, dkv_stride < qk_dim
     SPARSE_MLA_BWD_ERR_QK_DIM = -5,   // qk_dim not 576 or 512
     SPARSE_MLA_BWD_ERR_NO_CO = -6,    // the code object is not loaded
 };
@@ -30,12 +33,14 @@ int sparse_mla_bwd_co_loaded();
 // opus_sparse_mla_bwd::record_heads).
 int sparse_mla_bwd_record_heads(int num_heads);
 
-// dq (K1): dQ, and the P / dS records.  delta (optional, 0): rowsum(O * dO) [T, H] fp32, for
-// d_sink.
+// dq (K1): dQ [T, H, qk_dim] (dense), and the P / dS records.  delta (optional, 0): rowsum(O *
+// dO) [T, H] fp32 (dense), for d_sink.
 int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse, int64_t indices,
                       int64_t dq, int64_t p, int64_t ds, int64_t delta, int num_tokens,
                       int num_heads, int topk, int num_kv, int qk_dim, float softmax_scale,
-                      int64_t stream);
+                      int q_token_stride, int q_head_stride, int do_token_stride,
+                      int do_head_stride, int o_token_stride, int o_head_stride,
+                      int lse_token_stride, int lse_head_stride, int64_t stream);
 
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
 // 1].  The transposition (num_kv <= 81600, tokens < 65536) needs csr_ws_bytes of workspace; the
@@ -52,21 +57,25 @@ int sparse_mla_bwd_csr_sort(int64_t indices, int n, int num_kv, int64_t keys, in
 // partial_f32); trash: 36,864 B.
 int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
                                int64_t partial, int64_t trash, int num_tokens, int num_heads,
-                               int topk, int qk_dim, int partial_f32, int64_t stream);
+                               int topk, int qk_dim, int partial_f32, int q_token_stride,
+                               int q_head_stride, int do_token_stride, int do_head_stride,
+                               int64_t stream);
 
 // dkv_reduce (K3): dKV rows = merge-path sums of each KV row's partial rows.  dkv_bf16 0: write (or
-// with accumulate, add to) the fp32 dkv; set: write the bf16 sum there (dkv is read only with
-// accumulate and may be 0 without it). ws: dkv_reduce_ws_rows(n_entries, num_kv, qk_dim) rows of
-// qk_dim fp32; n_entries: the capacity of partial in rows.
+// with accumulate, add to) the fp32 dkv (row r at dkv + r * dkv_stride); set: write the bf16 sum
+// there (dense; dkv is read only with accumulate and may be 0 without it). ws:
+// dkv_reduce_ws_rows(n_entries, num_kv, qk_dim) rows of qk_dim fp32; n_entries: the capacity of
+// partial in rows.
 int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim);
 int sparse_mla_bwd_dkv_reduce(int64_t partial, int64_t row_ptr, int64_t dkv, int64_t dkv_bf16,
                               int num_kv, int qk_dim, int accumulate, int partial_f32, int64_t ws,
-                              int64_t n_entries, int64_t stream);
+                              int64_t n_entries, int dkv_stride, int64_t stream);
 
 // d_sink [H] fp32 = -sum_t exp(sink[h] - lse[t, h]) * delta[t, h] over all T tokens (delta from
 // dq): one launch, deterministic; ws: dsink_ws_bytes(H) bytes, no initial value needed.
 int64_t sparse_mla_bwd_dsink_ws_bytes(int num_heads);
 int sparse_mla_bwd_dsink(int64_t sink, int64_t lse, int64_t delta, int num_tokens, int num_heads,
-                         int64_t d_sink, int64_t ws, int64_t stream);
+                         int64_t d_sink, int64_t ws, int lse_token_stride, int lse_head_stride,
+                         int64_t stream);
 
 }   // extern "C"

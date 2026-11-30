@@ -44,6 +44,11 @@ struct sparse_mla_bwd_traits {
     static constexpr int TILE_BYTES = ROW_LINES * LINE_BYTES;   // 38,016 / 33,792
 };
 
+// q / o / do are read with element strides per token and per head (the last dimension is
+// contiguous); lse with strides per token and per head.  The host keeps a token's heads within
+// 32-bit buffer offsets: (H - 1) * head_stride + width <= 2^30 elements.  The other tensors are
+// dense.
+
 // dq (K1).  Field order is the kernel argument ABI of the prebuilt code object.
 struct sparse_mla_bwd_dq_kargs {
     const opus::bf16_t* ptr_q;    // [T, H, D_qk]
@@ -61,12 +66,20 @@ struct sparse_mla_bwd_dq_kargs {
     int num_kv;
     float softmax_scale;
     float* ptr_delta;   // optional [T, H]: delta = rowsum(O * dO), for d_sink
+    int q_token_stride;
+    int q_head_stride;
+    int do_token_stride;
+    int do_head_stride;
+    int o_token_stride;
+    int o_head_stride;
+    int lse_token_stride;
+    int lse_head_stride;
 };
 
 // dkv_partial (K2').
 struct sparse_mla_bwd_dkv_partial_kargs {
-    const opus::bf16_t* ptr_q;
-    const opus::bf16_t* ptr_do;
+    const opus::bf16_t* ptr_q;    // [T, H, D_qk]
+    const opus::bf16_t* ptr_do;   // [T, H, D_v]
     const opus::bf16_t* ptr_p;
     const opus::bf16_t* ptr_ds;
     // [T * topk]: partial row of (t, slot) in CSR (KV row, token) order; -1 = masked slot
@@ -78,6 +91,10 @@ struct sparse_mla_bwd_dkv_partial_kargs {
     int num_tokens;
     int num_heads;
     int topk;
+    int q_token_stride;
+    int q_head_stride;
+    int do_token_stride;
+    int do_head_stride;
 };
 
 // P / dS records (written by dq, read by dkv_partial): per token and 64-key block, a record holds 4

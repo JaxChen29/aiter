@@ -24,8 +24,11 @@ dKV alone, so that the latent cannot hide it; a second call must give bitwise th
 
 ``checks`` (``--checks``):
   reference   ``sparse_mla_ref`` equals ``sparse_mla_dsv4_ref`` when V is as wide as K
-  errors      the interface rejects the inputs that it cannot run (also strided views) and
-              accepts the bf16 KV pool shapes of ``sparse_mla_fwd``
+  errors      the interface rejects the inputs that it cannot run (also a strided last
+              dimension) and accepts the bf16 KV pool shapes of ``sparse_mla_fwd``
+  layouts     strided views (q / o slices of wider rows, a head-major do, lse as an [H, T]
+              transpose, kv / topk_indices slices, a padded-pitch kv pool, dkv_out a column
+              slice) give bitwise the results of dense copies
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
 
@@ -318,6 +321,10 @@ def check_errors():
     d_qk = kv.shape[1]
     pages = kv.view(4, 16, d_qk)
     bad_dkv_out = torch.zeros((64, d_qk), dtype=torch.bfloat16)
+    strided_q = torch.zeros((64, 32, 2 * d_qk), dtype=torch.bfloat16)[..., ::2]
+    overlapping_rows = torch.zeros(64 * 8 + d_qk, dtype=torch.float32).as_strided(
+        (64, d_qk), (8, 1)
+    )
     cases = [
         ("q", q[..., :D_V].contiguous(), "q width"),
         ("o", torch.cat([o, o[..., :64]], -1), "V is the latent"),
@@ -330,17 +337,21 @@ def check_errors():
         ("kv", kv[:, :D_V].contiguous().view(4, 16, D_V), r"kv must be \["),
         ("dkv_out", bad_dkv_out, "dkv_out must be"),
         ("dkv_out", torch.zeros(pages.shape, dtype=torch.float32), "shape of kv"),
-        # Strided views: the forward's wider out, a slice of a wider row, a padded page pitch.
-        ("o", torch.cat([o, o[..., :64]], -1)[..., :D_V], "o must be contiguous"),
-        ("q", q.transpose(0, 1).contiguous().transpose(0, 1), "q must be contiguous"),
-        ("topk_indices", idx.t().contiguous().t(), "topk_indices must be contiguous"),
-        ("kv", torch.cat([kv, kv[:, :64]], -1)[:, :d_qk], "kv must be contiguous"),
-        ("kv", torch.cat([pages, pages[:, :1]], 1)[:, :16], "padded page pitch"),
+        # Strided views are taken, except a strided last dimension; dkv_out is written in place.
+        ("q", strided_q, "last dimension of q must be contiguous"),
+        ("dkv_out", overlapping_rows, "rows that do not overlap"),
+        # [4, 16] pages of a 17-row pitch: no single row stride
+        (
+            "dkv_out",
+            torch.zeros((4, 17, d_qk), dtype=torch.float32)[:, :16],
+            "dkv_out must be viewable",
+            {"kv": pages},
+        ),
         ("num_chunks", 0, "num_chunks must be"),
     ]
     failures = []
-    for field, value, match in cases:
-        args = {**good, field: value}
+    for field, value, match, *extra in cases:
+        args = {**good, field: value, **(extra[0] if extra else {})}
         try:
             sparse_mla_bwd(**args, softmax_scale=SCALE)
         except ValueError as e:
@@ -400,9 +411,67 @@ def check_accumulate():
     return len(runs), failures
 
 
+def check_layouts():
+    """Strided views of the inputs must give bitwise the results of dense copies: q and o slices of
+    wider rows, a head-major do, lse as an [H, T] transpose, kv and topk_indices slices of wider
+    rows, a kv pool with a padded page pitch, dkv_out a column slice of a wider fp32 buffer (also
+    as a [nb, block, D] pool). The one-CTA and the two-CTA head counts, 3 chunks."""
+
+    def wider(t, extra):  # the values of t in rows `extra` elements wider
+        w = torch.zeros((*t.shape[:-1], t.shape[-1] + extra), dtype=t.dtype)
+        w[..., : t.shape[-1]] = t
+        return w[..., : t.shape[-1]]
+
+    runs, failures = 0, []
+    for H, d_rope in ((32, 64), (96, 64), (128, 0)):
+        c = Case(T=96, H=H, topk=100, npool=32, d_rope=d_rope, has_sink=True)
+        q, kv, do, sink, idx = make_inputs(c)
+        num_kv, d_qk = kv.shape
+        o = torch.randn((c.T, H, D_V), dtype=torch.bfloat16)
+        lse = torch.rand((c.T, H), dtype=torch.float32) * 4 + 8
+        base = torch.randn((num_kv, d_qk), dtype=torch.float32)
+
+        kw = {"qk_rope_head_dim": d_rope, "attn_sink": sink, "num_chunks": 3}
+        dense = (q, kv, o, do, lse, idx)
+        want = sparse_mla_bwd(*dense, SCALE, **kw)
+        want_acc = sparse_mla_bwd(*dense, SCALE, dkv_out=base.clone(), **kw)[1]
+        views = (
+            wider(q, 64),
+            wider(kv, 64),
+            wider(o, 64),
+            do.transpose(0, 1).contiguous().transpose(0, 1),
+            lse.t().contiguous().t(),
+            wider(idx, 28),
+        )
+        pages = kv.view(num_kv // 16, 16, d_qk)
+        padded_pool = torch.cat([pages, pages[:, :1]], 1)[:, :16]
+        out_rows = wider(base, 32)
+        out_pool = wider(base, 32).unflatten(0, (num_kv // 16, 16))
+        for tag, kv_view, dkv_out in (
+            ("views", views[1], out_rows),
+            ("padded pool", padded_pool, out_pool),
+        ):
+            runs += 1
+            args = (views[0], kv_view, *views[2:])
+            got = sparse_mla_bwd(*args, SCALE, **kw)
+            got_acc = sparse_mla_bwd(*args, SCALE, dkv_out=dkv_out, **kw)[1]
+            same = {
+                "dq": torch.equal(got[0], want[0]),
+                "dkv": torch.equal(got[1].reshape(num_kv, d_qk), want[1]),
+                "d_sink": torch.equal(got[2], want[2]),
+                "dkv_out": torch.equal(got_acc.reshape(num_kv, d_qk), want_acc),
+                "dkv_out pad": not dkv_out._base[..., d_qk:].any(),
+            }
+            for what, ok in same.items():
+                if not ok:
+                    failures.append(f"H={H} {tag}: {what} differs from the dense run")
+    return runs, failures
+
+
 CHECKS = {
     "reference": check_reference,
     "errors": check_errors,
+    "layouts": check_layouts,
     "accumulate": check_accumulate,
 }
 

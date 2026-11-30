@@ -111,10 +111,11 @@ dkv_partial_h128_body(const sparse_mla_bwd_dkv_partial_kargs& kargs) {
     // ---- prologue: Q / dO rows by DMA in two rounds of 64 and HR - 64 heads (heads >= H: OOB,
     // zero rows), A fragments -> a[] ----
     constexpr int NCQ = T::QK_DIM / 8, NCD = T::V_DIM / 8;
-    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * num_heads * T::QK_DIM,
-                               (unsigned)(num_heads * T::QK_DIM * 2));
-    auto g_do = opus::make_gmem(kargs.ptr_do + (long)token * num_heads * T::V_DIM,
-                                (unsigned)(num_heads * T::V_DIM * 2));
+    const int q_head_stride = kargs.q_head_stride, do_head_stride = kargs.do_head_stride;
+    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * kargs.q_token_stride,
+                               (unsigned)(((num_heads - 1) * q_head_stride + T::QK_DIM) * 2));
+    auto g_do = opus::make_gmem(kargs.ptr_do + (long)token * kargs.do_token_stride,
+                                (unsigned)(((num_heads - 1) * do_head_stride + T::V_DIM) * 2));
     constexpr int OOB = 0x40000000;
     auto dma_rows = [&](int h0, auto nrc) {   // rows h0 .. h0 + NR - 1 (NR = 64 or 32)
         constexpr int NR = decltype(nrc)::value;
@@ -122,13 +123,13 @@ dkv_partial_h128_body(const sparse_mla_bwd_dkv_partial_kargs& kargs) {
             const int p = 64 * i + lane, r = p / NCQ, ch = p % NCQ, h = h0 + r;
             const int c = (((ch >> 1) ^ ((r >> 1) & 3)) << 1) | (ch & 1);
             g_q.template async_load<8>(tile_smem + 1024 * i,
-                                       h < num_heads ? h * T::QK_DIM + 8 * c : OOB);
+                                       h < num_heads ? h * q_head_stride + 8 * c : OOB);
         }
         for (int i = wave; i < NCD * NR / 64; i += 4) {
             const int p = 64 * i + lane, r = p / NCD, ch = p % NCD, h = h0 + r;
             const int c = (((ch >> 1) ^ (r & 7)) << 1) | (ch & 1);
             g_do.template async_load<8>(out_smem + 1024 * i,
-                                        h < num_heads ? h * T::V_DIM + 8 * c : OOB);
+                                        h < num_heads ? h * do_head_stride + 8 * c : OOB);
         }
     };
     bf16x8_t q_rope[NG];                      // rope column tile (Q/K 576)

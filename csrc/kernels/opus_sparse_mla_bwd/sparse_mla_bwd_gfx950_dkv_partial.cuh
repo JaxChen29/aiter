@@ -103,6 +103,8 @@ __global__ __launch_bounds__(256,
     // A = Q^T / dO^T [16 d x 32 heads] per head group; heads >= H are zero rows.  Q, then dO, of
     // one group go through the staging area; 8 lanes load one 128 B segment of a row.
     bf16x8_t q_frag[NG][NQW], do_frag[NG][8];
+    const bf16_t* q_token = kargs.ptr_q + (long)token * kargs.q_token_stride;
+    const bf16_t* do_token = kargs.ptr_do + (long)token * kargs.do_token_stride;
 #pragma unroll
     for (int gr = 0; gr < NG; ++gr) {
         if (gr) __syncthreads();
@@ -112,10 +114,10 @@ __global__ __launch_bounds__(256,
 #pragma unroll
             for (int k = 0; k < T::ROW_LINES; ++k) {
                 const int c = 8 * k + cl;
-                bf16x8_t v = (h < num_heads)
-                                 ? reinterpret_cast<const bf16x8_t*>(
-                                       kargs.ptr_q + ((long)token * num_heads + h) * T::QK_DIM)[c]
-                                 : bf16x8_t{};
+                bf16x8_t v =
+                    (h < num_heads)
+                        ? reinterpret_cast<const bf16x8_t*>(q_token + h * kargs.q_head_stride)[c]
+                        : bf16x8_t{};
                 *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(s_out + q_sw(r, c * 16)) = v;
             }
         }
@@ -133,10 +135,10 @@ __global__ __launch_bounds__(256,
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 const int r = (k % 2) * 16 + hg, h = 32 * gr + r, c = 8 * (2 * (k / 2) + hf) + cl;
-                bf16x8_t v = (h < num_heads)
-                                 ? reinterpret_cast<const bf16x8_t*>(
-                                       kargs.ptr_do + ((long)token * num_heads + h) * T::V_DIM)[c]
-                                 : bf16x8_t{};
+                bf16x8_t v =
+                    (h < num_heads)
+                        ? reinterpret_cast<const bf16x8_t*>(do_token + h * kargs.do_head_stride)[c]
+                        : bf16x8_t{};
                 *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(s_out + d_sw(r, c * 16)) = v;
             }
         }

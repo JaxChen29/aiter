@@ -1732,6 +1732,14 @@ namespace py = pybind11;
           py::arg("num_kv"),                        \
           py::arg("qk_dim"),                        \
           py::arg("softmax_scale"),                 \
+          py::arg("q_token_stride"),                \
+          py::arg("q_head_stride"),                 \
+          py::arg("do_token_stride"),               \
+          py::arg("do_head_stride"),                \
+          py::arg("o_token_stride"),                \
+          py::arg("o_head_stride"),                 \
+          py::arg("lse_token_stride"),              \
+          py::arg("lse_head_stride"),               \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_csr_ws_bytes",            \
           &sparse_mla_bwd_csr_ws_bytes,             \
@@ -1776,6 +1784,10 @@ namespace py = pybind11;
           py::arg("topk"),                          \
           py::arg("qk_dim"),                        \
           py::arg("partial_f32"),                   \
+          py::arg("q_token_stride"),                \
+          py::arg("q_head_stride"),                 \
+          py::arg("do_token_stride"),               \
+          py::arg("do_head_stride"),                \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_reduce_ws_rows",      \
           &sparse_mla_bwd_dkv_reduce_ws_rows,       \
@@ -1794,6 +1806,7 @@ namespace py = pybind11;
           py::arg("partial_f32"),                   \
           py::arg("ws"),                            \
           py::arg("n_entries"),                     \
+          py::arg("dkv_stride"),                    \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dsink_ws_bytes",          \
           &sparse_mla_bwd_dsink_ws_bytes,           \
@@ -1807,6 +1820,8 @@ namespace py = pybind11;
           py::arg("num_heads"),                     \
           py::arg("d_sink"),                        \
           py::arg("ws"),                            \
+          py::arg("lse_token_stride"),              \
+          py::arg("lse_head_stride"),               \
           py::arg("stream"));
 
 #define NORM_PYBIND                                \

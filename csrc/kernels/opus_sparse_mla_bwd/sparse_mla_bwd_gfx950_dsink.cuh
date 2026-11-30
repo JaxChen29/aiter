@@ -8,8 +8,8 @@
 namespace opus_sparse_mla_bwd::gfx950 {
 
 // d_sink of the attention sink: d_sink[h] = -sum_t exp(sink[h] - lse[t, h]) * delta[t, h] over all
-// T tokens of a call (delta from dq).  One launch with a fixed summation order, so the result is
-// bitwise the same from run to run:
+// T tokens of a call (delta [T, H] from dq; lse with element strides lse_st / lse_sh).  One launch
+// with a fixed summation order, so the result is bitwise the same from run to run:
 // - CTA c sums tokens [c tpc, (c + 1) tpc).  Thread (r, h) = (tid / H, tid % H) takes every R-th
 //   token from r, with R = DSINK_THREADS / H: each step reads R whole rows of lse / delta, R H
 //   consecutive floats.  The R row sums go to part[c][h] in r order (row stride HP4 = H rounded up
@@ -23,6 +23,7 @@ namespace opus_sparse_mla_bwd::gfx950 {
 constexpr int DSINK_THREADS = 256, DSINK_CTAS = 64, DSINK_SLOTS = 64;
 __device__ unsigned dsink_ticket[DSINK_SLOTS];
 __global__ __launch_bounds__(DSINK_THREADS) void dsink_kernel(const float* sink, const float* lse,
+                                                              int lse_st, int lse_sh,
                                                               const float* delta, int T, int H,
                                                               int tpc, float* part, float* d_sink,
                                                               int slot) {
@@ -37,10 +38,8 @@ __global__ __launch_bounds__(DSINK_THREADS) void dsink_kernel(const float* sink,
         if (r < R) {
             const float s = sink[h];
 #pragma unroll 4
-            for (int t = t0 + r; t < t1; t += R) {
-                const long e = (long)t * H + h;
-                acc += expf(s - lse[e]) * delta[e];
-            }
+            for (int t = t0 + r; t < t1; t += R)
+                acc += expf(s - lse[(long)t * lse_st + (long)h * lse_sh]) * delta[(long)t * H + h];
         }
         sacc[tid] = acc;
         __syncthreads();

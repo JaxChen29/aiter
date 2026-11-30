@@ -98,11 +98,13 @@ __device__ __forceinline__ void reduce_row_sum(const bf16x8_t* src, int e0, int 
 }
 // dkv store cache policy (gfx940+: 1 = sc0, 2 = nt, 16 = sc1)
 constexpr int REDUCE_STORE_AUX = 16;
+// KV row r: dkv + r * dkv_stride (fp32), out16 + r * QK_DIM (bf16, dense).
 template<class T>
-__device__ __forceinline__ void reduce_row_store(long o, int L, fp32x4_t fa, fp32x4_t fb,
-                                                 fp32x4_t ft, float* dkv, bf16_t* out16,
-                                                 int accumulate) {
+__device__ __forceinline__ void reduce_row_store(int r, int L, fp32x4_t fa, fp32x4_t fb,
+                                                 fp32x4_t ft, float* dkv, int dkv_stride,
+                                                 bf16_t* out16, int accumulate) {
     const bool tail_lane = T::QK_DIM > 512 && L < 16;   // rope tail floats 512 + 4 L (Q/K 576)
+    const long o = (long)r * dkv_stride;
     if (accumulate) {
         const fp32x4_t* d = reinterpret_cast<const fp32x4_t*>(dkv + o);
         fa += d[L];
@@ -110,7 +112,7 @@ __device__ __forceinline__ void reduce_row_store(long o, int L, fp32x4_t fa, fp3
         if (tail_lane) ft += d[128 + L];
     }
     if (out16) {
-        auto g_out = opus::make_gmem(out16 + o, T::QK_DIM * 2);
+        auto g_out = opus::make_gmem(out16 + (long)r * T::QK_DIM, T::QK_DIM * 2);
         const auto cv = [](fp32x4_t v) {
             return bf16x4_t{(bf16_t)v[0], (bf16_t)v[1], (bf16_t)v[2], (bf16_t)v[3]};
         };
@@ -237,11 +239,9 @@ __device__ __forceinline__ void reduce_piece_add(const fp32x4_t* p, int L, fp32x
 // row of the last piece or -1; meta[2 c + 1] = the first piece: 0 none, 1 the row goes on past the
 // CTA, 2 the row ends in the CTA.
 template<class T, bool F32 = false>
-__global__ __launch_bounds__(64 * REDUCE_WAVES) void dkv_reduce_kernel(const void* partial,
-                                                                       const int* row_ptr,
-                                                                       float* dkv, bf16_t* out16,
-                                                                       int accumulate, int R,
-                                                                       fp32x4_t* piece, int* meta) {
+__global__ __launch_bounds__(64 * REDUCE_WAVES) void dkv_reduce_kernel(
+    const void* partial, const int* row_ptr, float* dkv, int dkv_stride, bf16_t* out16,
+    int accumulate, int R, fp32x4_t* piece, int* meta) {
     __shared__ fp32x4_t stage[REDUCE_STAGE_ROWS][T::QK_DIM / 4];
     __shared__ fp32x4_t wp[REDUCE_WAVES][2][T::QK_DIM / 4];
     __shared__ int sx[REDUCE_WAVES + 1], sy[REDUCE_WAVES + 1], sfl[REDUCE_WAVES];
@@ -287,7 +287,7 @@ __global__ __launch_bounds__(64 * REDUCE_WAVES) void dkv_reduce_kernel(const voi
     auto complete = [&](int r, fp32x4_t fa, fp32x4_t fb, fp32x4_t ft) {
         const int q = r - rs;
         if (q < REDUCE_STAGE_ROWS) reduce_piece_put<T>(stage[q], L, fa, fb, ft);
-        else reduce_row_store<T>((long)r * T::QK_DIM, L, fa, fb, ft, dkv, out16, accumulate);
+        else reduce_row_store<T>(r, L, fa, fb, ft, dkv, dkv_stride, out16, accumulate);
     };
     // phase A: the wave's row pieces.  Row r ends in the wave iff r < xe; it began before the wave
     // iff row_ptr[r] < ys. 1: wp[w][0] holds a piece of a row begun earlier (2: and the row ends
@@ -345,16 +345,16 @@ __global__ __launch_bounds__(64 * REDUCE_WAVES) void dkv_reduce_kernel(const voi
     // phase C: the burst of the staged rows (rows rs .. rs + n - 1 are contiguous)
     const int n = min(max(x1 - rs, 0), REDUCE_STAGE_ROWS);
     for (int q = w; q < n; q += REDUCE_WAVES)
-        reduce_row_store<T>((long)(rs + q) * T::QK_DIM, L, stage[q][L], stage[q][64 + L],
-                            T::QK_DIM > 512 && L < 16 ? stage[q][128 + L] : fp32x4_t{}, dkv, out16,
-                            accumulate);
+        reduce_row_store<T>(rs + q, L, stage[q][L], stage[q][64 + L],
+                            T::QK_DIM > 512 && L < 16 ? stage[q][128 + L] : fp32x4_t{}, dkv,
+                            dkv_stride, out16, accumulate);
 }
 // Rows that go past their first CTA: last piece of the CTA where the row begins + first pieces of
 // the next CTAs until the one where it ends, in CTA order.  One wave per CTA.
 template<class T>
 __global__ __launch_bounds__(256) void dkv_reduce_fix_kernel(const int* meta, const fp32x4_t* piece,
-                                                             int ncta, float* dkv, bf16_t* out16,
-                                                             int accumulate) {
+                                                             int ncta, float* dkv, int dkv_stride,
+                                                             bf16_t* out16, int accumulate) {
     const int c = opus::block_id_x() * 4 + __builtin_amdgcn_readfirstlane(opus::thread_id_x() / 64),
               L = opus::thread_id_x() % 64;
     if (c >= ncta) return;
@@ -366,7 +366,7 @@ __global__ __launch_bounds__(256) void dkv_reduce_fix_kernel(const int* meta, co
         reduce_piece_add<T>(piece + (long)(2 * v) * (T::QK_DIM / 4), L, fa, fb, ft);
         if (meta[2 * v + 1] == 2) break;
     }
-    reduce_row_store<T>((long)r * T::QK_DIM, L, fa, fb, ft, dkv, out16, accumulate);
+    reduce_row_store<T>(r, L, fa, fb, ft, dkv, dkv_stride, out16, accumulate);
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx950

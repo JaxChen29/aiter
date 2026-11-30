@@ -64,10 +64,15 @@ CSR_TOKENS_MAX = 65535
 CHUNK_TOKENS_DEFAULT = (
     4352  # num_chunks=None: the fewest chunks of at most this many tokens
 )
+STRIDE_MAX = 2**31 - 1  # the kernels take strides as int32
+HEAD_SPAN_MAX = (
+    2**30
+)  # elements: a token's heads of q / o / do within 32-bit buffer offsets
 
 
 # == JIT stubs: signatures must match SPARSE_MLA_BWD_PYBIND (csrc/include/rocm_ops.hpp) exactly ==================
-# Device addresses and the stream go as ints; qk_dim picks the Q/K width (576 or 512) at run time.
+# Device addresses and the stream go as ints, strides in elements; qk_dim picks the Q/K width (576 or
+# 512) at run time.
 def _make_ops():
     def op(fc_name):
         return compile_ops(_MODULE, fc_name=fc_name)
@@ -99,6 +104,14 @@ def _make_ops():
         num_kv: int,
         qk_dim: int,
         softmax_scale: float,
+        q_token_stride: int,
+        q_head_stride: int,
+        do_token_stride: int,
+        do_head_stride: int,
+        o_token_stride: int,
+        o_head_stride: int,
+        lse_token_stride: int,
+        lse_head_stride: int,
         stream: int,
     ) -> int: ...
 
@@ -148,6 +161,10 @@ def _make_ops():
         topk: int,
         qk_dim: int,
         partial_f32: int,
+        q_token_stride: int,
+        q_head_stride: int,
+        do_token_stride: int,
+        do_head_stride: int,
         stream: int,
     ) -> int: ...
 
@@ -166,6 +183,7 @@ def _make_ops():
         partial_f32: int,
         ws: int,
         n_entries: int,
+        dkv_stride: int,
         stream: int,
     ) -> int: ...
 
@@ -181,6 +199,8 @@ def _make_ops():
         num_heads: int,
         d_sink: int,
         ws: int,
+        lse_token_stride: int,
+        lse_head_stride: int,
         stream: int,
     ) -> int: ...
 
@@ -346,20 +366,65 @@ def _check_inputs(
             f"{tuple(kv.shape)}, got {tuple(dkv_out.shape)} {dkv_out.dtype}"
         )
 
-    # The kernels use the dense strides of each tensor. A strided view is not copied.
+    # Strided views are taken (see _layouts), except a strided last dimension; lse takes any
+    # strides.
     for name, t in tensors:
-        if t.is_contiguous():
-            continue
-        hint = (
-            " A [nb, block, D] pool with a padded page pitch is not supported."
-            if name == "kv"
-            else ""
-        )
+        if name != "lse" and t.shape[-1] > 1 and t.stride(-1) != 1:
+            raise ValueError(
+                f"{_NAME}: the last dimension of {name} must be contiguous (stride 1), got shape "
+                f"{tuple(t.shape)} strides {t.stride()}"
+            )
+    if dkv_out is not None and _dkv_rows(dkv_out, num_kv, d_qk) is None:
         raise ValueError(
-            f"{_NAME}: {name} must be contiguous, got shape {tuple(t.shape)} strides "
-            f"{t.stride()}.{hint}"
+            f"{_NAME}: dkv_out must be viewable as [num_kv, {d_qk}] rows that do not overlap, "
+            f"got shape {tuple(dkv_out.shape)} strides {dkv_out.stride()}"
         )
     return T, H, d_qk, d_v, TOPK, num_kv
+
+
+def _dkv_rows(dkv_out, num_kv, d_qk):
+    """dkv_out as [num_kv, D_qk] rows with one row stride (written in place), or None."""
+    try:
+        rows = dkv_out.view(num_kv, d_qk)
+    except RuntimeError:
+        return None
+    if num_kv > 1 and not d_qk <= rows.stride(0) <= STRIDE_MAX:
+        return None
+    return rows
+
+
+def _strides(t):
+    """Element strides, 0 for dimensions of size 1."""
+    return tuple(0 if n == 1 else st for n, st in zip(t.shape, t.stride()))
+
+
+def _layouts(q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk):
+    """The tensors as the kernels read them.
+
+    q / o / do / lse stay strided views: the kernels take their token and head strides. A copy is
+    made only when a stride exceeds int32 or a token's heads of q / o / do span more than
+    HEAD_SPAN_MAX elements (for example a head-major [H, T, D] layout). kv is copied when it is not
+    contiguous, topk_indices too, or padded with -1 to a multiple of TOPK_ALIGN slots (the kernels
+    skip trailing masked blocks). dkv_out: _dkv_rows. attn_sink has a unit stride
+    (_check_inputs).
+    """
+
+    def head_rows(t):
+        st, sh, _ = _strides(t)
+        span = (t.shape[1] - 1) * sh + t.shape[2]
+        return t.contiguous() if st > STRIDE_MAX or span > HEAD_SPAN_MAX else t
+
+    q, o, do = head_rows(q), head_rows(o), head_rows(do)
+    if max(_strides(lse)) > STRIDE_MAX:
+        lse = lse.contiguous()
+    kv2 = kv.reshape(num_kv, d_qk).contiguous()
+    topk = topk_indices.shape[1]
+    if topk % TOPK_ALIGN:
+        idx = F.pad(topk_indices, (0, TOPK_ALIGN - topk % TOPK_ALIGN), value=-1)
+    else:
+        idx = topk_indices.contiguous()
+    dkv_out2 = None if dkv_out is None else _dkv_rows(dkv_out, num_kv, d_qk)
+    return q, kv2, o, do, lse, idx, dkv_out2
 
 
 def _chunk_bounds(T, num_chunks):
@@ -424,7 +489,8 @@ def _run(
     ops, q, kv2, o, do, lse, idx, scale, buf, bounds, dkv_out, dkv_bf16, timers=None
 ):
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
-    dkv_out (added, fp32) or to dkv_bf16 (via dkv_acc).
+    dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
+    from _layouts.
 
     timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
     """
@@ -433,6 +499,10 @@ def _run(
     device = q.get_device()
     stream = _raw_stream(device)
     fp32_partial = int(buf["partial"].dtype == torch.float32)
+    q_st, q_sh, _ = _strides(q)
+    o_st, o_sh, _ = _strides(o)
+    do_st, do_sh, _ = _strides(do)
+    lse_st, lse_sh = _strides(lse)
 
     def launch(stage, op, *args):
         if timers is None:
@@ -468,6 +538,14 @@ def _run(
             num_kv,
             d_qk,
             scale,
+            q_st,
+            q_sh,
+            do_st,
+            do_sh,
+            o_st,
+            o_sh,
+            lse_st,
+            lse_sh,
             stream,
         )
         if "csr_ws" in buf:
@@ -513,6 +591,10 @@ def _run(
             topk,
             d_qk,
             fp32_partial,
+            q_st,
+            q_sh,
+            do_st,
+            do_sh,
             stream,
         )
         # dkv_reduce: with dkv_out every chunk adds to it; else the fp32 sum of the chunks lives
@@ -537,6 +619,7 @@ def _run(
             fp32_partial,
             buf["reduce_ws"].data_ptr(),
             n * topk,
+            d_qk if dst is None or num_kv == 1 else dst.stride(0),
             stream,
         )
 
@@ -562,7 +645,7 @@ def _sparse_mla_bwd_impl(
     arch = get_gfx()
     if arch != "gfx950":
         raise RuntimeError(f"{_NAME} requires gfx950, got {arch}")
-    T, H, d_qk, _, TOPK, num_kv = _check_inputs(
+    T, H, d_qk, _, _, num_kv = _check_inputs(
         q,
         kv,
         o,
@@ -577,19 +660,19 @@ def _sparse_mla_bwd_impl(
         num_chunks,
     )
     ops = _ops()
-    idx = topk_indices
-    if (
-        TOPK % TOPK_ALIGN
-    ):  # masked slots at the row tail (the kernels skip trailing masked blocks)
-        idx = F.pad(idx, (0, TOPK_ALIGN - TOPK % TOPK_ALIGN), value=-1).contiguous()
-    topk = idx.shape[1]
-    kv2 = kv.view(num_kv, d_qk)
-    dkv_out2 = None if dkv_out is None else dkv_out.view(num_kv, d_qk)
     sink = attn_sink is not None
     if T == 0:
-        dq = torch.empty_like(q)
-        dkv = dkv_out if dkv_out is not None else torch.zeros_like(kv)
+        dq = torch.empty((0, H, d_qk), dtype=torch.bfloat16, device=q.device)
+        dkv = (
+            dkv_out
+            if dkv_out is not None
+            else torch.zeros(kv.shape, dtype=kv.dtype, device=kv.device)
+        )
         return dq, dkv, (torch.zeros_like(attn_sink) if sink else None)
+    q, kv2, o, do, lse, idx, dkv_out2 = _layouts(
+        q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk
+    )
+    topk = idx.shape[1]
     bounds = _chunk_bounds(T, num_chunks)
     buf = _alloc(
         ops,
@@ -605,7 +688,11 @@ def _sparse_mla_bwd_impl(
         dkv_full_fp32,
         sink,
     )
-    dkv_bf16 = None if dkv_out is not None else torch.empty_like(kv)
+    dkv_bf16 = (
+        None
+        if dkv_out is not None
+        else torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+    )
     _run(
         ops,
         q,
@@ -634,6 +721,7 @@ def _sparse_mla_bwd_impl(
                 H,
                 d_sink.data_ptr(),
                 buf["dsink_ws"].data_ptr(),
+                *_strides(lse),
                 _raw_stream(q.get_device()),
             ),
             "d_sink",
@@ -712,10 +800,19 @@ def sparse_mla_bwd(
         contributions stay float32, so dKV has no bf16 rounding before the output. In both
         modes P and dS are bf16 operands of the bf16 MFMAs, as in other bf16 backwards.
 
+    Layouts:
+        Strided views are accepted. ``q``, ``o``, ``do`` and ``lse`` are read in place with
+        their token and head strides, for example ``o`` as a slice of a wider forward output or
+        ``lse`` as the transpose of an [H, T] tensor. They are copied only when a stride does
+        not fit int32 or the heads of one token span more than 2**30 elements (a head-major
+        layout of a long sequence). ``kv`` and ``topk_indices`` are copied when they are not
+        contiguous. ``dkv_out`` is written in place: it must be viewable as [num_kv, D_qk] rows
+        with one row stride, for example a column slice of a wider fp32 buffer. The last
+        dimension of every tensor except ``lse`` must have stride 1, else ValueError. ``dq``
+        and a bf16 ``dkv`` are new contiguous tensors.
+
     Limits:
-        gfx950 only. bf16 only. H <= 128 per call. All tensors must be contiguous. A strided
-        view, for example a pool with a padded page pitch, raises ValueError. The function does
-        not copy it.
+        gfx950 only. bf16 only. H <= 128 per call.
     """
     return _sparse_mla_bwd_impl(
         q,
