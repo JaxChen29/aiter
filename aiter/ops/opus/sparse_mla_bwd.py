@@ -1,0 +1,734 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Sparse MLA training backward with a wide Q/K and a narrow V (OPUS, gfx950).
+
+The op is the absorbed MLA of DeepSeek-V3.2 / V4, GLM-5.x and Kimi-K3.1 DSA. All heads share one KV
+row per token: ``kv = [latent | rope]``. K is the full row. V is the latent only. For GLM-5.3 and
+Kimi-K3.1, Q/K are 576 wide and V/O are 512 wide; DeepSeek-V4 has Q/K 512 (K = V).
+
+    S      = q @ kv^T * scale                                 D_qk = 576 or 512
+    P      = exp(S - lse)
+    O      = P @ kv[:, :D_v]                                  D_v  = 512
+    delta  = rowsum(O * dO)
+    dP     = dO @ kv[:, :D_v]^T
+    dS     = P * (dP - delta) * scale
+    dQ     = dS @ kv                                          [T, H, D_qk]
+    dKV    = scatter_add over top-k of sum_h(dS*Q + [P*dO | 0])     [num_kv, D_qk]
+    d_sink = -sum_t exp(sink - lse) * delta                   [H]
+
+The forward is ``sparse_mla_fwd(..., return_lse=True)`` on a bf16 pool of D_qk-wide rows. Its LSE
+uses the natural log and includes the sink. This backward uses the same convention. It accepts the
+bf16 pool shapes of the forward.
+
+Kernels (``csrc/kernels/opus_sparse_mla_bwd``), per chunk of tokens (``num_chunks``):
+
+    dq           delta, then S / P / dP / dS and dQ per token; writes P and dS (bf16 records)
+    csr          per KV row, the (token, slot) pairs that use it (transposition, or a radix sort)
+    dkv_partial  per (token, slot): its dKV row (dS^T Q + P^T dO) to a workspace of partial rows,
+                 grouped by KV row
+    dkv_reduce   merge-path sums of each KV row's partial rows into dKV (fp32, or bf16 on the last
+                 chunk)
+
+With ``attn_sink``, dq also writes delta and one reduction kernel (dsink) after the last chunk sums
+d_sink.
+
+Up to 64 heads run one CTA per token; 65..128 heads run two 64-head CTAs per token on one XCD. dq
+and, for 65..128 heads, dkv_partial are register-pinned kernels from the prebuilt code object
+``hsa/gfx950/sparse_mla_bwd/opus_sparse_mla_bwd_gfx950_pin.co``
+(csrc/kernels/opus_sparse_mla_bwd/build_co.sh), which the op requires; csr, dkv_reduce, dsink and
+dkv_partial for up to 64 heads are in the JIT module. Both hold the kernels of Q/K 576 and 512. The results are
+bitwise the same from run to run.
+"""
+
+import functools
+import itertools
+import os
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+from ...jit.core import AITER_ASM_DIR, compile_ops
+from ...jit.utils.chip_info import get_gfx
+
+_NAME = "sparse_mla_bwd"
+_MODULE = "module_sparse_mla_bwd_opus"
+_CO_FILE = "opus_sparse_mla_bwd_gfx950_pin.co"
+D_V = 512
+TOPK_ALIGN = 64  # the kernels walk the top-k slots in blocks of 64; the op pads with -1
+TOPK_MAX = 2048
+H_MAX = 128
+CSR_KV_MAX = 81600  # the transposition CSR keeps a uint16 cursor per KV row in LDS
+CSR_TOKENS_MAX = 65535
+CHUNK_TOKENS_DEFAULT = (
+    4352  # num_chunks=None: the fewest chunks of at most this many tokens
+)
+
+
+# == JIT stubs: signatures must match SPARSE_MLA_BWD_PYBIND (csrc/include/rocm_ops.hpp) exactly ==================
+# Device addresses and the stream go as ints; qk_dim picks the Q/K width (576 or 512) at run time.
+def _make_ops():
+    def op(fc_name):
+        return compile_ops(_MODULE, fc_name=fc_name)
+
+    @op("sparse_mla_bwd_load_co")
+    def load_co(path: str) -> int: ...
+
+    @op("sparse_mla_bwd_co_loaded")
+    def co_loaded() -> int: ...
+
+    @op("sparse_mla_bwd_record_heads")
+    def record_heads(num_heads: int) -> int: ...
+
+    @op("sparse_mla_bwd_dq")
+    def dq(
+        q: int,
+        kv: int,
+        dout: int,
+        o: int,
+        lse: int,
+        indices: int,
+        dq: int,
+        p: int,
+        ds: int,
+        delta: int,
+        num_tokens: int,
+        num_heads: int,
+        topk: int,
+        num_kv: int,
+        qk_dim: int,
+        softmax_scale: float,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_csr_ws_bytes")
+    def csr_ws_bytes(num_kv: int) -> int: ...
+
+    @op("sparse_mla_bwd_csr_temp_bytes")
+    def csr_temp_bytes(n: int, num_kv: int) -> int: ...
+
+    @op("sparse_mla_bwd_csr_transpose")
+    def csr_transpose(
+        indices: int,
+        num_tokens: int,
+        topk: int,
+        num_kv: int,
+        dest: int,
+        row_ptr: int,
+        ws: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_csr_sort")
+    def csr_sort(
+        indices: int,
+        n: int,
+        num_kv: int,
+        keys: int,
+        inv: int,
+        row_ptr: int,
+        temp: int,
+        temp_bytes: int,
+        dest: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_dkv_partial")
+    def dkv_partial(
+        q: int,
+        dout: int,
+        p: int,
+        ds: int,
+        dest: int,
+        partial: int,
+        trash: int,
+        num_tokens: int,
+        num_heads: int,
+        topk: int,
+        qk_dim: int,
+        partial_f32: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_dkv_reduce_ws_rows")
+    def dkv_reduce_ws_rows(n_entries: int, num_kv: int, qk_dim: int) -> int: ...
+
+    @op("sparse_mla_bwd_dkv_reduce")
+    def dkv_reduce(
+        partial: int,
+        row_ptr: int,
+        dkv: int,
+        dkv_bf16: int,
+        num_kv: int,
+        qk_dim: int,
+        accumulate: int,
+        partial_f32: int,
+        ws: int,
+        n_entries: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_dsink_ws_bytes")
+    def dsink_ws_bytes(num_heads: int) -> int: ...
+
+    @op("sparse_mla_bwd_dsink")
+    def dsink(
+        sink: int,
+        lse: int,
+        delta: int,
+        num_tokens: int,
+        num_heads: int,
+        d_sink: int,
+        ws: int,
+        stream: int,
+    ) -> int: ...
+
+    fns = {
+        "load_co": load_co,
+        "co_loaded": co_loaded,
+        "record_heads": record_heads,
+        "dq": dq,
+        "csr_ws_bytes": csr_ws_bytes,
+        "csr_temp_bytes": csr_temp_bytes,
+        "csr_transpose": csr_transpose,
+        "csr_sort": csr_sort,
+        "dkv_partial": dkv_partial,
+        "dkv_reduce_ws_rows": dkv_reduce_ws_rows,
+        "dkv_reduce": dkv_reduce,
+        "dsink_ws_bytes": dsink_ws_bytes,
+        "dsink": dsink,
+    }
+    # the eager body: the launches take ints only, so skip the torch custom-op dispatch of each call
+    return SimpleNamespace(**{k: getattr(f, "_eager_body", f) for k, f in fns.items()})
+
+
+_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
+    lambda device: torch.cuda.current_stream(device).cuda_stream
+)
+
+
+@functools.cache
+def _ops():
+    """The module, with its code object (the register-pinned dq / dkv_partial) loaded once."""
+    ops = _make_ops()
+    path = os.path.join(AITER_ASM_DIR, get_gfx(), "sparse_mla_bwd", _CO_FILE)
+    if not os.path.exists(path):
+        raise RuntimeError(f"{_NAME}: the code object {path} is missing")
+    rc = ops.load_co(path)
+    if rc != 0 or not ops.co_loaded():
+        raise RuntimeError(f"{_NAME}: loading the code object {path} failed ({rc})")
+    return ops
+
+
+def _check(rc, what):
+    if rc != 0:
+        raise RuntimeError(f"{_NAME}: {what} failed ({rc})")
+
+
+def _check_inputs(
+    q,
+    kv,
+    o,
+    do,
+    lse,
+    topk_indices,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    attn_sink,
+    dkv_out,
+    dkv_full_fp32=False,
+    num_chunks=None,
+):
+    """Check one call against the contract of ``sparse_mla_bwd``.
+
+    Returns ``(T, H, D_qk, D_v, TOPK, num_kv)``.
+    """
+    if kv_lora_rank <= 0 or qk_rope_head_dim < 0:
+        raise ValueError(
+            f"{_NAME}: need kv_lora_rank > 0 and qk_rope_head_dim >= 0, got "
+            f"{kv_lora_rank} / {qk_rope_head_dim}"
+        )
+    d_qk = kv_lora_rank + qk_rope_head_dim
+    d_v = kv_lora_rank
+    if kv_lora_rank != D_V or qk_rope_head_dim not in (0, 64):
+        raise ValueError(
+            f"{_NAME}: the kernels support kv_lora_rank 512 with qk_rope_head_dim 64 (Q/K 576) or 0 "
+            f"(Q/K 512), got {kv_lora_rank} / {qk_rope_head_dim}"
+        )
+    if dkv_full_fp32 and dkv_out is None:
+        raise ValueError(f"{_NAME}: dkv_full_fp32=True needs dkv_out (float32)")
+    if num_chunks is not None and (
+        isinstance(num_chunks, bool)
+        or not isinstance(num_chunks, int)
+        or num_chunks < 1
+    ):
+        raise ValueError(
+            f"{_NAME}: num_chunks must be None or an int >= 1, got {num_chunks!r}"
+        )
+
+    tensors = [
+        ("q", q),
+        ("kv", kv),
+        ("o", o),
+        ("do", do),
+        ("lse", lse),
+        ("topk_indices", topk_indices),
+    ]
+    if attn_sink is not None:
+        tensors.append(("attn_sink", attn_sink))
+    if dkv_out is not None:
+        tensors.append(("dkv_out", dkv_out))
+    for name, t in tensors:
+        if not t.is_cuda:
+            raise ValueError(f"{_NAME}: {name} must be on the GPU, got {t.device}")
+
+    for name, t in (("q", q), ("kv", kv), ("o", o), ("do", do)):
+        if t.dtype != torch.bfloat16:
+            raise ValueError(f"{_NAME}: {name} must be bf16, got {t.dtype}")
+    if lse.dtype != torch.float32:
+        raise ValueError(f"{_NAME}: lse must be float32, got {lse.dtype}")
+    if topk_indices.dtype != torch.int32:
+        raise ValueError(
+            f"{_NAME}: topk_indices must be int32, got {topk_indices.dtype}"
+        )
+
+    if q.ndim != 3:
+        raise ValueError(f"{_NAME}: q must be [T, H, D_qk], got {tuple(q.shape)}")
+    T, H, _ = q.shape
+    if H > H_MAX:
+        raise ValueError(
+            f"{_NAME}: the kernels support up to {H_MAX} heads per call, got {H}"
+        )
+    if q.shape[2] != d_qk:
+        raise ValueError(
+            f"{_NAME}: q width {q.shape[2]} != kv_lora_rank + qk_rope_head_dim = {d_qk}"
+        )
+    # The bf16 pool shapes of sparse_mla_fwd. Each one is a flat [num_kv, D_qk] pool.
+    kv_shape_ok = kv.shape[-1:] == (d_qk,) and (
+        kv.ndim in (2, 3) or (kv.ndim == 4 and kv.shape[1:3] == (1, 1))
+    )
+    if not kv_shape_ok:
+        raise ValueError(
+            f"{_NAME}: kv must be [num_kv, {d_qk}], [nb, block, {d_qk}] or "
+            f"[num_kv, 1, 1, {d_qk}], got {tuple(kv.shape)}"
+        )
+    num_kv = kv.numel() // d_qk
+    for name, t in (("o", o), ("do", do)):
+        if tuple(t.shape) != (T, H, d_v):
+            raise ValueError(
+                f"{_NAME}: {name} must be [{T}, {H}, {d_v}] (V is the latent only), got "
+                f"{tuple(t.shape)}"
+            )
+    if tuple(lse.shape) != (T, H):
+        raise ValueError(f"{_NAME}: lse must be [{T}, {H}], got {tuple(lse.shape)}")
+    # The grid size comes from q. A shorter index tensor would be read past its end.
+    if topk_indices.ndim != 2 or topk_indices.shape[0] != T:
+        raise ValueError(
+            f"{_NAME}: topk_indices must be [T={T}, TOPK], got {tuple(topk_indices.shape)}"
+        )
+    TOPK = topk_indices.shape[1]
+    if not 0 < TOPK <= TOPK_MAX:
+        raise ValueError(f"{_NAME}: need 0 < TOPK <= {TOPK_MAX}, got {TOPK}")
+
+    if attn_sink is not None and (
+        tuple(attn_sink.shape) != (H,) or attn_sink.dtype != torch.float32
+    ):
+        raise ValueError(
+            f"{_NAME}: attn_sink must be [{H}] float32, got {tuple(attn_sink.shape)} "
+            f"{attn_sink.dtype}"
+        )
+    if dkv_out is not None and (
+        dkv_out.shape != kv.shape or dkv_out.dtype != torch.float32
+    ):
+        raise ValueError(
+            f"{_NAME}: dkv_out must be a float32 tensor with the shape of kv "
+            f"{tuple(kv.shape)}, got {tuple(dkv_out.shape)} {dkv_out.dtype}"
+        )
+
+    # The kernels use the dense strides of each tensor. A strided view is not copied.
+    for name, t in tensors:
+        if t.is_contiguous():
+            continue
+        hint = (
+            " A [nb, block, D] pool with a padded page pitch is not supported."
+            if name == "kv"
+            else ""
+        )
+        raise ValueError(
+            f"{_NAME}: {name} must be contiguous, got shape {tuple(t.shape)} strides "
+            f"{t.stride()}.{hint}"
+        )
+    return T, H, d_qk, d_v, TOPK, num_kv
+
+
+def _chunk_bounds(T, num_chunks):
+    """Token boundaries of the passes: ``num_chunks`` chunks (at most T) whose sizes differ by at
+    most one; with None the fewest chunks of at most CHUNK_TOKENS_DEFAULT tokens."""
+    n = -(-T // CHUNK_TOKENS_DEFAULT) if num_chunks is None else min(num_chunks, T)
+    return [T * i // n for i in range(n + 1)]
+
+
+def _alloc(
+    ops, T, H, d_qk, topk, num_kv, tc, passes, device, dkv_out, fp32_partial, sink
+):
+    """The per-call workspace: P / dS records, partial rows, csr and dkv_reduce buffers of one
+    chunk of at most ``tc`` tokens (``passes`` chunks in all)."""
+    hr = ops.record_heads(H)
+    buf = {
+        "dq": torch.empty((T, H, d_qk), dtype=torch.bfloat16, device=device),
+        "p": torch.empty((tc, hr, topk), dtype=torch.bfloat16, device=device),
+        "ds": torch.empty((tc, hr, topk), dtype=torch.bfloat16, device=device),
+        "partial": torch.empty(
+            (tc, topk, d_qk),
+            dtype=torch.float32 if fp32_partial else torch.bfloat16,
+            device=device,
+        ),
+        "trash": torch.empty((32, 576), dtype=torch.bfloat16, device=device),
+        "delta": (
+            torch.empty((T, H), dtype=torch.float32, device=device) if sink else None
+        ),
+        "dsink_ws": (
+            torch.empty(ops.dsink_ws_bytes(H), dtype=torch.uint8, device=device)
+            if sink
+            else None
+        ),
+        "dkv_acc": (
+            torch.empty((num_kv, d_qk), dtype=torch.float32, device=device)
+            if dkv_out is None and passes > 1
+            else None
+        ),
+        "csr_dest": torch.empty(tc * topk, dtype=torch.int32, device=device),
+        "csr_row_ptr": torch.empty(num_kv + 1, dtype=torch.int32, device=device),
+        "reduce_ws": torch.empty(
+            (ops.dkv_reduce_ws_rows(tc * topk, num_kv, d_qk), d_qk),
+            dtype=torch.float32,
+            device=device,
+        ),
+    }
+    if num_kv <= CSR_KV_MAX and tc <= CSR_TOKENS_MAX:
+        buf["csr_ws"] = torch.empty(
+            ops.csr_ws_bytes(num_kv), dtype=torch.uint8, device=device
+        )
+    else:
+        n = tc * topk
+        buf["csr_keys"] = torch.empty(n, dtype=torch.int32, device=device)
+        buf["csr_inv"] = torch.empty(n, dtype=torch.int32, device=device)
+        buf["csr_temp"] = torch.empty(
+            ops.csr_temp_bytes(n, num_kv), dtype=torch.uint8, device=device
+        )
+    return buf
+
+
+def _run(
+    ops, q, kv2, o, do, lse, idx, scale, buf, bounds, dkv_out, dkv_bf16, timers=None
+):
+    """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
+    dkv_out (added, fp32) or to dkv_bf16 (via dkv_acc).
+
+    timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
+    """
+    T, H, d_qk = q.shape
+    num_kv, topk = kv2.shape[0], idx.shape[1]
+    device = q.get_device()
+    stream = _raw_stream(device)
+    fp32_partial = int(buf["partial"].dtype == torch.float32)
+
+    def launch(stage, op, *args):
+        if timers is None:
+            _check(op(*args), stage)
+            return
+        e0 = torch.cuda.Event(enable_timing=True)
+        e1 = torch.cuda.Event(enable_timing=True)
+        e0.record()
+        _check(op(*args), stage)
+        e1.record()
+        timers.setdefault(stage, []).append((e0, e1))
+
+    delta = buf["delta"]
+    for c0, c1 in itertools.pairwise(bounds):
+        n = c1 - c0
+        qc, oc, doc, lc, ic = q[c0:c1], o[c0:c1], do[c0:c1], lse[c0:c1], idx[c0:c1]
+        launch(
+            "dq",
+            ops.dq,
+            qc.data_ptr(),
+            kv2.data_ptr(),
+            doc.data_ptr(),
+            oc.data_ptr(),
+            lc.data_ptr(),
+            ic.data_ptr(),
+            buf["dq"][c0:c1].data_ptr(),
+            buf["p"].data_ptr(),
+            buf["ds"].data_ptr(),
+            0 if delta is None else delta[c0:c1].data_ptr(),
+            n,
+            H,
+            topk,
+            num_kv,
+            d_qk,
+            scale,
+            stream,
+        )
+        if "csr_ws" in buf:
+            launch(
+                "csr",
+                ops.csr_transpose,
+                ic.data_ptr(),
+                n,
+                topk,
+                num_kv,
+                buf["csr_dest"].data_ptr(),
+                buf["csr_row_ptr"].data_ptr(),
+                buf["csr_ws"].data_ptr(),
+                stream,
+            )
+        else:
+            launch(
+                "csr",
+                ops.csr_sort,
+                ic.data_ptr(),
+                n * topk,
+                num_kv,
+                buf["csr_keys"].data_ptr(),
+                buf["csr_inv"].data_ptr(),
+                buf["csr_row_ptr"].data_ptr(),
+                buf["csr_temp"].data_ptr(),
+                buf["csr_temp"].numel(),
+                buf["csr_dest"].data_ptr(),
+                stream,
+            )
+        launch(
+            "dkv_partial",
+            ops.dkv_partial,
+            qc.data_ptr(),
+            doc.data_ptr(),
+            buf["p"].data_ptr(),
+            buf["ds"].data_ptr(),
+            buf["csr_dest"].data_ptr(),
+            buf["partial"].data_ptr(),
+            buf["trash"].data_ptr(),
+            n,
+            H,
+            topk,
+            d_qk,
+            fp32_partial,
+            stream,
+        )
+        # dkv_reduce: with dkv_out every chunk adds to it; else the fp32 sum of the chunks lives
+        # in dkv_acc (none with one chunk) and the last chunk writes bf16
+        first, last = c0 == 0, c1 == T
+        if dkv_out is not None:
+            dst, out16, acc = dkv_out, None, True
+        elif last:
+            dst, out16, acc = buf["dkv_acc"], dkv_bf16, not first
+        else:
+            dst, out16, acc = buf["dkv_acc"], None, not first
+        launch(
+            "dkv_reduce",
+            ops.dkv_reduce,
+            buf["partial"].data_ptr(),
+            buf["csr_row_ptr"].data_ptr(),
+            0 if dst is None else dst.data_ptr(),
+            0 if out16 is None else out16.data_ptr(),
+            num_kv,
+            d_qk,
+            int(acc),
+            fp32_partial,
+            buf["reduce_ws"].data_ptr(),
+            n * topk,
+            stream,
+        )
+
+
+def _sparse_mla_bwd_impl(
+    q,
+    kv,
+    o,
+    do,
+    lse,
+    topk_indices,
+    softmax_scale,
+    *,
+    kv_lora_rank=512,
+    qk_rope_head_dim=64,
+    attn_sink=None,
+    dkv_out=None,
+    dkv_full_fp32=False,
+    num_chunks=None,
+    timers=None,
+):
+    """``sparse_mla_bwd`` with optional per-stage CUDA event timers (dict name -> [(start, end)])."""
+    arch = get_gfx()
+    if arch != "gfx950":
+        raise RuntimeError(f"{_NAME} requires gfx950, got {arch}")
+    T, H, d_qk, _, TOPK, num_kv = _check_inputs(
+        q,
+        kv,
+        o,
+        do,
+        lse,
+        topk_indices,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        attn_sink,
+        dkv_out,
+        dkv_full_fp32,
+        num_chunks,
+    )
+    ops = _ops()
+    idx = topk_indices
+    if (
+        TOPK % TOPK_ALIGN
+    ):  # masked slots at the row tail (the kernels skip trailing masked blocks)
+        idx = F.pad(idx, (0, TOPK_ALIGN - TOPK % TOPK_ALIGN), value=-1).contiguous()
+    topk = idx.shape[1]
+    kv2 = kv.view(num_kv, d_qk)
+    dkv_out2 = None if dkv_out is None else dkv_out.view(num_kv, d_qk)
+    sink = attn_sink is not None
+    if T == 0:
+        dq = torch.empty_like(q)
+        dkv = dkv_out if dkv_out is not None else torch.zeros_like(kv)
+        return dq, dkv, (torch.zeros_like(attn_sink) if sink else None)
+    bounds = _chunk_bounds(T, num_chunks)
+    buf = _alloc(
+        ops,
+        T,
+        H,
+        d_qk,
+        topk,
+        num_kv,
+        max(b - a for a, b in itertools.pairwise(bounds)),
+        len(bounds) - 1,
+        q.device,
+        dkv_out2,
+        dkv_full_fp32,
+        sink,
+    )
+    dkv_bf16 = None if dkv_out is not None else torch.empty_like(kv)
+    _run(
+        ops,
+        q,
+        kv2,
+        o,
+        do,
+        lse,
+        idx,
+        float(softmax_scale),
+        buf,
+        bounds,
+        dkv_out2,
+        None if dkv_bf16 is None else dkv_bf16.view(num_kv, d_qk),
+        timers,
+    )
+    dkv = dkv_out if dkv_out is not None else dkv_bf16
+    d_sink = None
+    if sink:  # one deterministic reduction over all tokens (delta from dq)
+        d_sink = torch.empty(H, dtype=torch.float32, device=q.device)
+        _check(
+            ops.dsink(
+                attn_sink.data_ptr(),
+                lse.data_ptr(),
+                buf["delta"].data_ptr(),
+                T,
+                H,
+                d_sink.data_ptr(),
+                buf["dsink_ws"].data_ptr(),
+                _raw_stream(q.get_device()),
+            ),
+            "d_sink",
+        )
+    return buf["dq"], dkv, d_sink
+
+
+def sparse_mla_bwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    o: torch.Tensor,
+    do: torch.Tensor,
+    lse: torch.Tensor,
+    topk_indices: torch.Tensor,
+    softmax_scale: float,
+    *,
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
+    attn_sink: torch.Tensor | None = None,
+    dkv_out: torch.Tensor | None = None,
+    dkv_full_fp32: bool = False,
+    num_chunks: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Backward of sparse (top-k gathered) MLA attention where V may be narrower than Q/K.
+
+    The arguments after ``softmax_scale`` are keyword-only, as in ``sparse_mla_fwd``.
+
+    Args:
+        q: [T, H, kv_lora_rank + qk_rope_head_dim] bf16. The queries of the forward.
+        kv: bf16 pool of latent | rope rows, D_qk = kv_lora_rank + qk_rope_head_dim wide. All
+            heads share them. K is the full row and V is the latent. The shapes are the bf16
+            ones of ``sparse_mla_fwd``: [num_kv, D_qk], [nb, block, D_qk] (num_kv = nb * block)
+            or [num_kv, 1, 1, D_qk]. ``topk_indices`` gives global row ids into ``kv``. With
+            context parallelism, ``kv`` is the gathered (global) KV and ``q`` is the local
+            slice.
+        o: [T, H, kv_lora_rank] bf16. The output of the forward.
+        do: [T, H, kv_lora_rank] bf16. The gradient of ``o``.
+        lse: [T, H] float32. The natural-log LSE of the forward
+            (``sparse_mla_fwd(..., return_lse=True)``). It includes the sink when
+            ``attn_sink`` is set. A row with only -1 indices has -inf.
+        topk_indices: [T, TOPK] int32, TOPK <= 2048. Global row ids into ``kv``. -1 is a masked
+            slot. Each slot is a separate key, as in the forward. The kernels skip the 64-slot
+            blocks after the last valid slot of a row, so valid slots first is fastest. A TOPK that is not a multiple of 64 is padded with -1.
+        softmax_scale: The scale of the forward. It is required. For absorbed MLA it comes
+            from the unabsorbed head width (for example ``1/sqrt(192 + 64)``, times a YaRN
+            mscale if any), not from the 576-wide row.
+        kv_lora_rank: The width of V, and of the first part of K. 512 for GLM-5.x,
+            Kimi-K3.1 and DeepSeek-V4. The kernels support 512.
+        qk_rope_head_dim: The width of the rope part of K: 64 (Q/K 576), or 0 (Q/K 512, K = V,
+            as in DeepSeek-V4).
+        attn_sink: Optional [H] float32 sink per head, as in the forward.
+        dkv_out: Optional float32 accumulator with the shape of ``kv``. If set, dKV is added
+            to it in float32, and it is returned as ``dkv``. Use it to sum chunk or
+            context-parallel parts in fp32 before one cast.
+        dkv_full_fp32: Keep the contribution of each (token, slot) to its KV row in float32
+            as well (see Precision). It needs ``dkv_out``. It doubles the dKV workspace and
+            its memory traffic: the backward takes about 1.6x the time.
+        num_chunks: Passes over the tokens. The op splits the T tokens into ``num_chunks``
+            chunks of near-equal size (at most T chunks) and runs its kernels one chunk at a
+            time. None (the default) takes the fewest chunks of at most 4352 tokens. The
+            workspace is about ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes,
+            Hp = H rounded up to 16 (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead
+            of ``2 * D_qk`` for ``dkv_full_fp32``: 10.6 GiB for 4352-token chunks at TOPK 2048,
+            D_qk 576, H 32. More chunks save memory; fewer are a little faster. The chunking
+            changes the order of the dKV sums across chunks, so other counts give results
+            that differ in the last bits.
+
+    Returns:
+        ``(dq, dkv, d_sink)``. ``dq`` is [T, H, D_qk] bf16. ``dkv`` has the shape and dtype
+        (bf16) of ``kv``: the op sums dKV in float32 and rounds it once. With ``dkv_out``,
+        ``dkv`` is ``dkv_out``. ``d_sink`` is [H] float32, or None without a sink.
+
+    Precision:
+        By default the op stores the contribution of each (token, slot) to its KV row as
+        bf16. Then it adds these contributions in float32. With ``dkv_full_fp32`` the
+        contributions stay float32, so dKV has no bf16 rounding before the output. In both
+        modes P and dS are bf16 operands of the bf16 MFMAs, as in other bf16 backwards.
+
+    Limits:
+        gfx950 only. bf16 only. H <= 128 per call. All tensors must be contiguous. A strided
+        view, for example a pool with a padded page pitch, raises ValueError. The function does
+        not copy it.
+    """
+    return _sparse_mla_bwd_impl(
+        q,
+        kv,
+        o,
+        do,
+        lse,
+        topk_indices,
+        softmax_scale,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        attn_sink=attn_sink,
+        dkv_out=dkv_out,
+        dkv_full_fp32=dkv_full_fp32,
+        num_chunks=num_chunks,
+    )

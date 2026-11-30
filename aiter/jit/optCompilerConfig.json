@@ -1809,6 +1809,18 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_sparse_mla_bwd_opus": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/opus_sparse_mla_bwd/sparse_mla_bwd.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_sparse_mla_bwd/sparse_mla_bwd_pybind.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_mha_fwd": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/mha_common.cu'",

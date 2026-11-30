@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+//
+// Host entry points of the sparse MLA training backward (sparse_mla_bwd.cu), plain C so that pybind
+// and ctypes can both call them.  Device addresses and the HIP stream are passed as int64.  Every
+// launch returns a hipError_t, or one of the negative codes below for a call the kernels do not
+// take, 0 on success.  qk_dim: the Q/K width, 576 or 512; one module holds the kernels of both.
+#pragma once
+#include <cstdint>
+
+enum {
+    SPARSE_MLA_BWD_ERR_HEADS = -1,   // dkv_partial: no kernel for these record heads
+    SPARSE_MLA_BWD_ERR_TOPK = -2,    // dq: top-k > 2048 or not a multiple of 64
+    // H outside 1..128, T < 1, or a CSR shape the transposition does not take
+    SPARSE_MLA_BWD_ERR_SHAPE = -3,
+    SPARSE_MLA_BWD_ERR_ARGS = -4,     // dkv_reduce: missing dkv / ws
+    SPARSE_MLA_BWD_ERR_QK_DIM = -5,   // qk_dim not 576 or 512
+    SPARSE_MLA_BWD_ERR_NO_CO = -6,    // the code object is not loaded
+};
+
+extern "C" {
+
+// The register-pinned code object (opus_sparse_mla_bwd_gfx950_pin.co): dq for every head count and
+// dkv_partial for records of 96 / 128 heads, both Q/K widths.  Required: load it once before the
+// launches.
+int sparse_mla_bwd_load_co(const char* path);
+int sparse_mla_bwd_co_loaded();
+
+// Heads per P / dS record (the dq -> dkv_partial workspace layout,
+// opus_sparse_mla_bwd::record_heads).
+int sparse_mla_bwd_record_heads(int num_heads);
+
+// dq (K1): dQ, and the P / dS records.  delta (optional, 0): rowsum(O * dO) [T, H] fp32, for
+// d_sink.
+int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse, int64_t indices,
+                      int64_t dq, int64_t p, int64_t ds, int64_t delta, int num_tokens,
+                      int num_heads, int topk, int num_kv, int qk_dim, float softmax_scale,
+                      int64_t stream);
+
+// CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
+// 1].  The transposition (num_kv <= 81600, tokens < 65536) needs csr_ws_bytes of workspace; the
+// radix-sort fallback needs keys / inv [n] int32 and csr_temp_bytes of temporary storage.
+int64_t sparse_mla_bwd_csr_ws_bytes(int num_kv);
+int64_t sparse_mla_bwd_csr_temp_bytes(int n, int num_kv);
+int sparse_mla_bwd_csr_transpose(int64_t indices, int num_tokens, int topk, int num_kv,
+                                 int64_t dest, int64_t row_ptr, int64_t ws, int64_t stream);
+int sparse_mla_bwd_csr_sort(int64_t indices, int n, int num_kv, int64_t keys, int64_t inv,
+                            int64_t row_ptr, int64_t temp, int64_t temp_bytes, int64_t dest,
+                            int64_t stream);
+
+// dkv_partial (K2'): the dKV row of each (token, slot) to partial[dest] (bf16, or fp32 with
+// partial_f32); trash: 36,864 B.
+int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                               int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                               int topk, int qk_dim, int partial_f32, int64_t stream);
+
+// dkv_reduce (K3): dKV rows = merge-path sums of each KV row's partial rows.  dkv_bf16 0: write (or
+// with accumulate, add to) the fp32 dkv; set: write the bf16 sum there (dkv is read only with
+// accumulate and may be 0 without it). ws: dkv_reduce_ws_rows(n_entries, num_kv, qk_dim) rows of
+// qk_dim fp32; n_entries: the capacity of partial in rows.
+int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim);
+int sparse_mla_bwd_dkv_reduce(int64_t partial, int64_t row_ptr, int64_t dkv, int64_t dkv_bf16,
+                              int num_kv, int qk_dim, int accumulate, int partial_f32, int64_t ws,
+                              int64_t n_entries, int64_t stream);
+
+// d_sink [H] fp32 = -sum_t exp(sink[h] - lse[t, h]) * delta[t, h] over all T tokens (delta from
+// dq): one launch, deterministic; ws: dsink_ws_bytes(H) bytes, no initial value needed.
+int64_t sparse_mla_bwd_dsink_ws_bytes(int num_heads);
+int sparse_mla_bwd_dsink(int64_t sink, int64_t lse, int64_t delta, int num_tokens, int num_heads,
+                         int64_t d_sink, int64_t ws, int64_t stream);
+
+}   // extern "C"
