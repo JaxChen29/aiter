@@ -95,14 +95,16 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, ch
     };
     const int lane_elem = (lane % 8) * 8;
     const int lane_byte = (lane % 8) * 16;
-    // byte offset of the lane's 16 B of row max(r, 0): full-rate 24-bit multiply
+    // byte offset of the lane's 16 B of row max(r, 0): full-rate 24-bit multiply.  The host keeps
+    // the KV rows under 4 GiB (num_kv * QK_DIM * 2 < 2^32, so num_kv < 2^24); a masked slot's row
+    // (>= num_kv, or wrapped by the mask) loads real rows or zeros, and its -inf mask discards them
     auto gather_voff_bytes = [&](int r) {
-        const int rr = r >= 0 ? r : 0;   // the mask makes it v_mul_u32_u24 (num_kv < 2^24)
+        const int rr = r >= 0 ? r : 0;   // the mask makes it v_mul_u32_u24
         return (int)((unsigned)(rr & 0xffffff) * (unsigned)(T::QK_DIM * 2) + (unsigned)lane_byte);
     };
     // the loop's row loads: OOB-safe buffer loads (0 past the token's indices)
     auto g_idx = opus::make_gmem(indices, (unsigned)(topk * 4));
-    // max(r, 0) * QK_DIM + lane_elem with a full-rate 24-bit multiply (num_kv < 2^24)
+    // max(r, 0) * QK_DIM + lane_elem with a full-rate 24-bit multiply
     auto gather_voff = [&](int r) {
         const int rr = r >= 0 ? r : 0;
         return (int)((unsigned)(rr & 0xffffff) * (unsigned)T::QK_DIM + (unsigned)lane_elem);
@@ -170,8 +172,12 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, ch
             regs::template write_acc<decltype(c)::value>(fp32x4_t{0.f, 0.f, 0.f, 0.f});
         });
         __builtin_amdgcn_sched_barrier(0);
+        // a slot outside [0, num_kv) is masked, as -1 (the CSR skips it too)
 #pragma unroll
-        for (int k = 0; k < NIDX; ++k)   // key mask: the bits of 0.f (valid) or -inf (idx < 0)
+        for (int k = 0; k < NIDX; ++k)
+            if ((unsigned)slots[k] >= (unsigned)kargs.num_kv) slots[k] = -1;
+#pragma unroll
+        for (int k = 0; k < NIDX; ++k)   // key mask: the bits of 0.f (valid) or -inf (masked)
             if (opus::thread_id_x() + 256 * k < topk)
                 s_mask[opus::thread_id_x() + 256 * k] = slots[k] < 0 ? (int)0xff800000u : 0;
         tail_scan_put(slots, topk, s_last_block);
@@ -401,7 +407,7 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, ch
                         kv_smem + buf_gather + wave * T::BRICK_BYTES + k * T::LINE_BYTES, voff,
                         k * 128);
             });
-            // next gather offset (24-bit multiply: num_kv < 2^24)
+            // next gather offset (24-bit multiply, as gather_voff_bytes)
             if constexpr (j == P.vslot + 1) {
                 const int rr = row_next >= 0 ? row_next : 0;
                 gather_voff_next = (int)((unsigned)(rr & 0xffffff) * (unsigned)(T::QK_DIM * 2) +

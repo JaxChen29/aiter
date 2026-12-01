@@ -125,8 +125,8 @@ int dkv_reduce_launch(const void* partial, const int* row_ptr, float* dkv, int d
     return (int)hipGetLastError();
 }
 
-// Fallback CSR (num_kv > CSR_KV_MAX): rocPRIM radix sort on the low bit_width(num_kv) bits only
-// (2^bits > num_kv, so -1 = all ones sorts last).
+// Fallback CSR (num_kv > CSR_KV_MAX): rocPRIM radix sort of csr_sort_key on the low
+// bit_width(num_kv) bits only (2^bits > num_kv, so the all-ones key of a masked slot sorts last).
 int csr_bits(int num_kv) { return 32 - __builtin_clz((unsigned)num_kv); }
 // Transposition CSR: tokens of the chunk in num_parts parts of tokens_per_part consecutive tokens.
 void csr_parts(int num_tokens, int& tokens_per_part, int& num_parts) {
@@ -177,6 +177,9 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
     if (d < 0) return SPARSE_MLA_BWD_ERR_QK_DIM;
     if (topk > d576_t::TOPK_MAX || topk % d576_t::BLOCK_KEYS) return SPARSE_MLA_BWD_ERR_TOPK;
     if (num_heads < 1 || num_heads > 128) return SPARSE_MLA_BWD_ERR_SHAPE;
+    // the KV gather uses 32-bit buffer offsets
+    if (num_kv < 1 || (int64_t)num_kv * qk_dim * 2 >= (int64_t(1) << 32))
+        return SPARSE_MLA_BWD_ERR_SHAPE;
     if (!g_co) return SPARSE_MLA_BWD_ERR_NO_CO;
     sparse_mla_bwd_dq_kargs kargs{ptr_of<const bf16_t>(q),
                                   ptr_of<const bf16_t>(kv),
@@ -218,9 +221,10 @@ int64_t sparse_mla_bwd_csr_ws_bytes(int num_kv) {
 
 int64_t sparse_mla_bwd_csr_temp_bytes(int n, int num_kv) {
     size_t bytes = 0;
-    (void)rocprim::radix_sort_pairs(nullptr, bytes, (const unsigned*)nullptr, (unsigned*)nullptr,
-                                    rocprim::counting_iterator<int>(0), (int*)nullptr, n, 0,
-                                    csr_bits(num_kv));
+    (void)rocprim::radix_sort_pairs(
+        nullptr, bytes, rocprim::make_transform_iterator((const int*)nullptr, csr_sort_key{num_kv}),
+        (unsigned*)nullptr, rocprim::counting_iterator<int>(0), (int*)nullptr, n, 0,
+        csr_bits(num_kv));
     return (int64_t)bytes;
 }
 
@@ -229,7 +233,8 @@ int64_t sparse_mla_bwd_csr_temp_bytes(int n, int num_kv) {
 // shape needs the rocPRIM path.
 int sparse_mla_bwd_csr_transpose(int64_t indices, int num_tokens, int topk, int num_kv,
                                  int64_t dest, int64_t row_ptr, int64_t ws, int64_t stream) {
-    if (num_kv > CSR_KV_MAX || num_tokens >= 65536 || num_tokens <= 0 || topk > 2 * CSR_BLOCK_SIZE)
+    if (num_kv > CSR_KV_MAX || num_tokens > CSR_TOKENS_MAX || num_tokens <= 0 ||
+        topk > 2 * CSR_BLOCK_SIZE)
         return SPARSE_MLA_BWD_ERR_SHAPE;
     const hipStream_t s = ptr_of<ihipStream_t>(stream);
     int tokens_per_part, num_parts;
@@ -267,8 +272,10 @@ int sparse_mla_bwd_csr_sort(int64_t indices, int n, int num_kv, int64_t keys, in
     const hipStream_t s = ptr_of<ihipStream_t>(stream);
     size_t bytes = (size_t)temp_bytes;
     hipError_t e = rocprim::radix_sort_pairs(
-        ptr_of<void>(temp), bytes, ptr_of<const unsigned>(indices), ptr_of<unsigned>(keys),
-        rocprim::counting_iterator<int>(0), ptr_of<int>(inv), n, 0, csr_bits(num_kv), s);
+        ptr_of<void>(temp), bytes,
+        rocprim::make_transform_iterator(ptr_of<const int>(indices), csr_sort_key{num_kv}),
+        ptr_of<unsigned>(keys), rocprim::counting_iterator<int>(0), ptr_of<int>(inv), n, 0,
+        csr_bits(num_kv), s);
     if (e != hipSuccess) return (int)e;
     hipLaunchKernelGGL(csr_row_ptr_kernel, dim3((n + 1 + 255) / 256), dim3(256), 0, s,
                        ptr_of<const unsigned>(keys), n, num_kv, ptr_of<int>(row_ptr));

@@ -14,7 +14,8 @@
 enum {
     SPARSE_MLA_BWD_ERR_HEADS = -1,   // dkv_partial: no kernel for these record heads
     SPARSE_MLA_BWD_ERR_TOPK = -2,    // dq: top-k > 2048 or not a multiple of 64
-    // H outside 1..128, T < 1, or a CSR shape the transposition does not take
+    // H outside 1..128, T < 1, KV rows of 4 GiB or more, or a CSR shape the transposition does not
+    // take
     SPARSE_MLA_BWD_ERR_SHAPE = -3,
     SPARSE_MLA_BWD_ERR_ARGS = -4,     // dkv_reduce: missing dkv / ws, dkv_stride < qk_dim
     SPARSE_MLA_BWD_ERR_QK_DIM = -5,   // qk_dim not 576 or 512
@@ -34,7 +35,8 @@ int sparse_mla_bwd_co_loaded();
 int sparse_mla_bwd_record_heads(int num_heads);
 
 // dq (K1): dQ [T, H, qk_dim] (dense), and the P / dS records.  delta (optional, 0): rowsum(O *
-// dO) [T, H] fp32 (dense), for d_sink.
+// dO) [T, H] fp32 (dense), for d_sink.  num_kv * qk_dim * 2 < 2^32; slots outside [0, num_kv) are
+// masked (the CSR skips them as well).
 int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse, int64_t indices,
                       int64_t dq, int64_t p, int64_t ds, int64_t delta, int num_tokens,
                       int num_heads, int topk, int num_kv, int qk_dim, float softmax_scale,
@@ -43,7 +45,7 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
                       int lse_token_stride, int lse_head_stride, int64_t stream);
 
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
-// 1].  The transposition (num_kv <= 81600, tokens < 65536) needs csr_ws_bytes of workspace; the
+// 1].  The transposition (num_kv <= 81600, tokens <= 65280) needs csr_ws_bytes of workspace; the
 // radix-sort fallback needs keys / inv [n] int32 and csr_temp_bytes of temporary storage.
 int64_t sparse_mla_bwd_csr_ws_bytes(int num_kv);
 int64_t sparse_mla_bwd_csr_temp_bytes(int n, int num_kv);

@@ -24,9 +24,18 @@ namespace opus_sparse_mla_bwd::gfx950 {
 // deterministic. dest (not its inverse) is produced: written in entry order it is coalesced, and
 // dkv_partial uses it to write each slot's contribution straight into its CSR position, so
 // dkv_reduce reads every KV row's contributions as one contiguous run. Indices < 0 or >= num_kv are
-// skipped.  Needs num_kv <= CSR_KV_MAX (cursors in LDS) and chunk tokens < 65536. csr_scatter LDS:
-// 2 B per row + CTA offsets <= 160 KB
-constexpr int CSR_BLOCK_SIZE = 1024, CSR_KV_MAX = 81600;
+// skipped.  Needs num_kv <= CSR_KV_MAX (cursors in LDS) and chunk tokens <= CSR_TOKENS_MAX: parts
+// of at most 255 tokens, so a row's 8-bit count in a part cannot overflow (a token selects a row
+// once). csr_scatter LDS: 2 B per row + CTA offsets <= 160 KB
+constexpr int CSR_BLOCK_SIZE = 1024, CSR_KV_MAX = 81600, CSR_TOKENS_MAX = 255 * 256;
+// Sort key of the rocPRIM fallback: the KV row, or all ones (sorts last) for a slot outside [0,
+// num_kv), so that the low bit_width(num_kv) bits the sort reads order every entry.
+struct csr_sort_key {
+    int num_kv;
+    __host__ __device__ unsigned operator()(int r) const {
+        return (unsigned)r < (unsigned)num_kv ? (unsigned)r : 0xffffffffu;
+    }
+};
 __global__ __launch_bounds__(CSR_BLOCK_SIZE) void csr_count_kernel(const int* idx, int Tc, int topk,
                                                                    int TP, int num_kv,
                                                                    unsigned* hist) {

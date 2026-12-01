@@ -31,11 +31,15 @@ dKV alone, so that the latent cannot hide it; a second call must give bitwise th
               slice) give bitwise the results of dense copies
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
+  chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
+              tokens (65280); explicit counts give near-equal chunks
+  indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
 Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 only.
 """
 
 import argparse
+import itertools
 import re
 from dataclasses import dataclass
 
@@ -46,7 +50,8 @@ import aiter
 from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.opus.sparse_mla_bwd import (
-    CHUNK_TOKENS_DEFAULT,
+    TOPK_ALIGN,
+    _chunk_bounds,
     _sparse_mla_bwd_impl,
     sparse_mla_bwd,
 )
@@ -150,11 +155,10 @@ def test_perf(model, num_chunks):
         "topk": s.topk,
         "num_kv": s.num_kv,
         "D_qk": s.d_qk,
-        "chunks": (
-            -(-s.T // CHUNK_TOKENS_DEFAULT)
-            if num_chunks is None
-            else min(num_chunks, s.T)
-        ),
+        "chunks": len(
+            _chunk_bounds(s.T, -(-s.topk // TOPK_ALIGN) * TOPK_ALIGN, num_chunks)
+        )
+        - 1,
         "us": us,
         "TFLOPS": (f_dq + f_partial) / us / 1e6,
         "dq cos": cos,
@@ -348,6 +352,14 @@ def check_errors():
             {"kv": pages},
         ),
         ("num_chunks", 0, "num_chunks must be"),
+        # 4 GiB of bf16 KV rows (a broadcast view: no memory)
+        (
+            "kv",
+            torch.zeros((1, d_qk), dtype=torch.bfloat16).expand(
+                2**32 // (2 * d_qk) + 1, d_qk
+            ),
+            "under 4 GiB",
+        ),
     ]
     failures = []
     for field, value, match, *extra in cases:
@@ -468,11 +480,71 @@ def check_layouts():
     return runs, failures
 
 
+def check_indices():
+    """Slots outside [0, num_kv) (num_kv, past it, 2**24 + 7, 2**31 - 1, -2, -2**31) must give
+    bitwise the results of -1 in the same slots: the transposition CSR (num_kv 4096) and the rocPRIM one
+    (num_kv 90000 > 81600), one-CTA and two-CTA head counts."""
+    runs, failures = 0, []
+    for H, npool in ((32, 4032), (96, 4032), (32, 89936)):
+        c = Case(T=64, H=H, topk=256, npool=npool, has_sink=True)
+        q, kv, do, sink, idx = make_inputs(c)
+        num_kv = kv.shape[0]
+        o = torch.randn((c.T, H, D_V), dtype=torch.bfloat16)
+        lse = torch.rand((c.T, H), dtype=torch.float32) * 4 + 8
+        bad = torch.tensor(
+            [num_kv, num_kv + 12345, 2**24 + 7, 2**31 - 1, -2, -(2**31)],
+            dtype=torch.int32,
+        )
+        pick = torch.rand(idx.shape) < 0.2
+        wild = torch.where(pick, bad[torch.randint(0, len(bad), idx.shape)], idx)
+        masked = torch.where(pick, torch.full_like(idx, -1), idx)
+        runs += 1
+        want = sparse_mla_bwd(q, kv, o, do, lse, masked, SCALE, attn_sink=sink)
+        got = sparse_mla_bwd(q, kv, o, do, lse, wild, SCALE, attn_sink=sink)
+        for what, x, y in zip(("dq", "dkv", "d_sink"), got, want):
+            if not torch.equal(x, y):
+                failures.append(
+                    f"H={H} num_kv={num_kv}: {what} differs from the -1 run"
+                )
+    return runs, failures
+
+
+def check_chunks():
+    """Chunk bounds: the default count for (T, padded top-k), and near-equal explicit chunks."""
+    want = {  # (T, topk): default chunks
+        (17408, 2048): 4,
+        (8705, 2048): 3,
+        (8192, 512): 1,
+        (17409, 512): 2,
+        (4096, 1024): 1,
+        (65280, 64): 1,
+        (65281, 64): 2,
+    }
+    failures = []
+    for (T, topk), n in want.items():
+        got = len(_chunk_bounds(T, topk, None)) - 1
+        if got != n:
+            failures.append(f"T={T} topk={topk}: {got} default chunks, want {n}")
+    for T, n in ((100, 3), (5, 8)):
+        b = _chunk_bounds(T, 64, n)
+        sizes = [y - x for x, y in itertools.pairwise(b)]
+        if (
+            b[0] != 0
+            or b[-1] != T
+            or len(sizes) != min(n, T)
+            or max(sizes) - min(sizes) > 1
+        ):
+            failures.append(f"T={T} num_chunks={n}: bounds {b}")
+    return len(want) + 2, failures
+
+
 CHECKS = {
     "reference": check_reference,
     "errors": check_errors,
     "layouts": check_layouts,
     "accumulate": check_accumulate,
+    "chunks": check_chunks,
+    "indices": check_indices,
 }
 
 

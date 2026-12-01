@@ -60,11 +60,14 @@ TOPK_ALIGN = 64  # the kernels walk the top-k slots in blocks of 64; the op pads
 TOPK_MAX = 2048
 H_MAX = 128
 CSR_KV_MAX = 81600  # the transposition CSR keeps a uint16 cursor per KV row in LDS
-CSR_TOKENS_MAX = 65535
-CHUNK_TOKENS_DEFAULT = (
-    4352  # num_chunks=None: the fewest chunks of at most this many tokens
-)
+# ... and counts rows in parts of <= 255 tokens (8-bit counts): at most 255 * 256 tokens per chunk
+CSR_TOKENS_MAX = 255 * 256
+# num_chunks=None: the fewest chunks of at most this many (token, slot) entries (tokens x top-k padded to
+# TOPK_ALIGN), so that the workspace bound does not depend on the top-k: 4352 tokens at top-k 2048, 17408 at 512;
+# at most CSR_TOKENS_MAX tokens (the transposition CSR)
+CHUNK_ENTRIES_DEFAULT = 4352 * 2048
 STRIDE_MAX = 2**31 - 1  # the kernels take strides as int32
+KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
     2**30
 )  # elements: a token's heads of q / o / do within 32-bit buffer offsets
@@ -334,6 +337,13 @@ def _check_inputs(
             f"[num_kv, 1, 1, {d_qk}], got {tuple(kv.shape)}"
         )
     num_kv = kv.numel() // d_qk
+    # The KV gather uses 32-bit buffer offsets: the bf16 rows must stay under 4 GiB.
+    kv_max = (KV_BYTES_MAX - 1) // (2 * d_qk)
+    if not 0 < num_kv <= kv_max:
+        raise ValueError(
+            f"{_NAME}: need 0 < num_kv <= {kv_max} for D_qk {d_qk} (the KV rows under 4 GiB), "
+            f"got {num_kv}"
+        )
     for name, t in (("o", o), ("do", do)):
         if tuple(t.shape) != (T, H, d_v):
             raise ValueError(
@@ -427,10 +437,14 @@ def _layouts(q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk):
     return q, kv2, o, do, lse, idx, dkv_out2
 
 
-def _chunk_bounds(T, num_chunks):
+def _chunk_bounds(T, topk, num_chunks):
     """Token boundaries of the passes: ``num_chunks`` chunks (at most T) whose sizes differ by at
-    most one; with None the fewest chunks of at most CHUNK_TOKENS_DEFAULT tokens."""
-    n = -(-T // CHUNK_TOKENS_DEFAULT) if num_chunks is None else min(num_chunks, T)
+    most one; with None the fewest chunks of at most CHUNK_ENTRIES_DEFAULT (token, slot) entries
+    and CSR_TOKENS_MAX tokens. topk: the padded top-k (a multiple of TOPK_ALIGN)."""
+    if num_chunks is None:
+        n = -(-T // min(CHUNK_ENTRIES_DEFAULT // topk, CSR_TOKENS_MAX))
+    else:
+        n = min(num_chunks, T)
     return [T * i // n for i in range(n + 1)]
 
 
@@ -673,7 +687,7 @@ def _sparse_mla_bwd_impl(
         q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk
     )
     topk = idx.shape[1]
-    bounds = _chunk_bounds(T, num_chunks)
+    bounds = _chunk_bounds(T, topk, num_chunks)
     buf = _alloc(
         ops,
         T,
@@ -762,9 +776,10 @@ def sparse_mla_bwd(
         lse: [T, H] float32. The natural-log LSE of the forward
             (``sparse_mla_fwd(..., return_lse=True)``). It includes the sink when
             ``attn_sink`` is set. A row with only -1 indices has -inf.
-        topk_indices: [T, TOPK] int32, TOPK <= 2048. Global row ids into ``kv``. -1 is a masked
-            slot. Each slot is a separate key, as in the forward. The kernels skip the 64-slot
-            blocks after the last valid slot of a row, so valid slots first is fastest. A TOPK that is not a multiple of 64 is padded with -1.
+        topk_indices: [T, TOPK] int32, TOPK <= 2048. Global row ids into ``kv``. A slot outside
+            [0, num_kv), for example -1, is masked. Each slot is a separate key, as in the
+            forward. The kernels skip the 64-slot blocks after the last valid slot of a row, so
+            valid slots first is fastest. A TOPK that is not a multiple of 64 is padded with -1.
         softmax_scale: The scale of the forward. It is required. For absorbed MLA it comes
             from the unabsorbed head width (for example ``1/sqrt(192 + 64)``, times a YaRN
             mscale if any), not from the 576-wide row.
@@ -781,11 +796,13 @@ def sparse_mla_bwd(
             its memory traffic: the backward takes about 1.6x the time.
         num_chunks: Passes over the tokens. The op splits the T tokens into ``num_chunks``
             chunks of near-equal size (at most T chunks) and runs its kernels one chunk at a
-            time. None (the default) takes the fewest chunks of at most 4352 tokens. The
-            workspace is about ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes,
-            Hp = H rounded up to 16 (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead
-            of ``2 * D_qk`` for ``dkv_full_fp32``: 10.6 GiB for 4352-token chunks at TOPK 2048,
-            D_qk 576, H 32. More chunks save memory; fewer are a little faster. The chunking
+            time. None (the default) takes the fewest chunks of at most 4352 * 2048 (token,
+            slot) entries: 4352 tokens at TOPK 2048, 17408 at TOPK 512 (TOPK rounded up to a
+            multiple of 64, at most 65280 tokens). The workspace is about
+            ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes, Hp = H rounded up to 16
+            (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead of ``2 * D_qk`` for
+            ``dkv_full_fp32``: at the default bound 10.6 GiB for D_qk 576 at H 32, 13.8 GiB at
+            H 128. More chunks save memory; fewer are faster. The chunking
             changes the order of the dKV sums across chunks, so other counts give results
             that differ in the last bits.
 
@@ -812,7 +829,8 @@ def sparse_mla_bwd(
         and a bf16 ``dkv`` are new contiguous tensors.
 
     Limits:
-        gfx950 only. bf16 only. H <= 128 per call.
+        gfx950 only. bf16 only. H <= 128 per call. The bf16 ``kv`` rows must stay under 4 GiB
+        (num_kv * D_qk * 2 < 2**32: 3,728,270 rows at D_qk 576, 4,194,303 at 512).
     """
     return _sparse_mla_bwd_impl(
         q,
