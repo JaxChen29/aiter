@@ -144,31 +144,34 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             }
         });
     };
-    // key tile kt into output half ob, row 16 (kt % 2) + l
+    // key tile kt into output half ob, row 16 (kt % 2) + l; column tiles n0, n0 + 1 interleave
+    // their WMMA chains (the stock scheduler runs each chain back to back)
     auto compute_tile = [&](int kt, int ob, const b_ops& bo) {
-        const bf16x16_t(&bds)[NG] = bo.ds;
-        const bf16x16_t(&bp)[NG] = bo.p;
         OPUS_LDS_ADDR char* orow = s_out + ob + (16 * (kt % 2) + lm) * OP;
-        static_for<NQW>([&](auto nc) {
-            constexpr int n = decltype(nc)::value;
-            fp32x8_t c = {};
-            static_for<NG>([&](auto gc) {
-                c = wmma(q_frag[decltype(gc)::value][n], bds[decltype(gc)::value], c);
+        static_for<(NQW + 1) / 2>([&](auto pc) {
+            constexpr int n0 = 2 * decltype(pc)::value, NN = n0 + 1 < NQW ? 2 : 1;
+            fp32x8_t c[NN] = {};
+            static_for<NG * NN>([&](auto ic) {
+                constexpr int gr = decltype(ic)::value / NN, j = decltype(ic)::value % NN;
+                c[j] = wmma(q_frag[gr][n0 + j], bo.ds[gr], c[j]);
             });
-            if constexpr (n < 8)
-                static_for<NG>([&](auto gc) {
-                    c = wmma(do_frag[decltype(gc)::value][n], bp[decltype(gc)::value], c);
-                });
+            static_for<NG * NN>([&](auto ic) {
+                constexpr int gr = decltype(ic)::value / NN, j = decltype(ic)::value % NN;
+                if constexpr (n0 + j < 8) c[j] = wmma(do_frag[gr][n0 + j], bo.p[gr], c[j]);
+            });
             // C' column: key 16 (kt % 2) + l % 16, d = col(n) + 8 g .. + 7
-            const int d = col(n) + 8 * g;
-            if constexpr (F32) {
-                *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d) =
-                    fp32x4_t{c[0], c[1], c[2], c[3]};
-                *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d + 16) =
-                    fp32x4_t{c[4], c[5], c[6], c[7]};
-            } else {
-                *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * d) = to_bf16x8(c);
-            }
+            static_for<NN>([&](auto jc) {
+                constexpr int j = decltype(jc)::value;
+                const int d = col(n0 + j) + 8 * g;
+                if constexpr (F32) {
+                    *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d) =
+                        fp32x4_t{c[j][0], c[j][1], c[j][2], c[j][3]};
+                    *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d + 16) =
+                        fp32x4_t{c[j][4], c[j][5], c[j][6], c[j][7]};
+                } else {
+                    *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * d) = to_bf16x8(c[j]);
+                }
+            });
         });
     };
     // Up to 64 record heads (2 waves a SIMD) B is double-buffered and the halves are stored by
