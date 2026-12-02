@@ -14,8 +14,8 @@
 // heads.  A lane's C'
 // column is 8 consecutive d of one key: it is staged as 16 B (32 B with F32) in an LDS half (32
 // keys, rows padded to 16 B mod 256 B), and each half is stored as whole partial rows (512 B an
-// instruction), all 8 rows of a wave read from LDS before their stores, the rows of masked slots
-// skipped.  F32: partial rows in fp32 (the full-fp32 dKV mode).
+// instruction), the rows of masked slots skipped.  F32: partial rows in fp32 (the full-fp32 dKV
+// mode).
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 
@@ -171,39 +171,58 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             }
         });
     };
-    // Up to 64 record heads (2 waves a SIMD) B is double-buffered and a wave's 8 rows are read from
-    // LDS in one batch; with 96 / 128 heads (408 / 544 VGPRs of A) single B sets and 4-row batches.
-    constexpr int NBO = NG <= 2 ? 2 : 1, BATCH = NG <= 2 ? 8 : 4;
+    // Up to 64 record heads (2 waves a SIMD) B is double-buffered and the halves are stored by
+    // async copies from LDS; with 96 / 128 heads (408 / 544 VGPRs of A) single B sets, and the
+    // stores go through VGPRs in 4-row batches (the async copies' addresses would cost the second
+    // wave a SIMD at 96 heads).
+    constexpr int NBO = NG <= 2 ? 2 : 1;
     // half hh (output half ob) to the partial rows: wave w stores rows 8 w .. 8 w + 7, lane l the
-    // 16 B pieces l + 32 k of a row, the LDS reads of a batch of rows first; masked slots (dest <
-    // 0) store nothing.  dest: lane l holds the block's slots l and 32 + l.
+    // 16 B pieces l + 32 k of a row; masked slots (dest < 0) store nothing.  dest: lane l holds the
+    // block's slots l and 32 + l.  The next block's barrier waits for the async copies (ASYNCcnt)
+    // before the halves are written again.
     constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32;
+    const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
+    auto row_dst = [&](int dr) {
+        return reinterpret_cast<char*>(kargs.ptr_partial) + (long)dr * D * (F32 ? 4 : 2) +
+               16 * lane;
+    };
     auto store_half = [&](int hh, int ob, int dest) {
-        static_for<8 / BATCH>([&](auto bc) {
-            constexpr int r0 = decltype(bc)::value * BATCH;
-            fp32x4_t v[BATCH][NP];
-            static_for<BATCH * NP>([&](auto c) {
-                constexpr int rr = decltype(c)::value / NP, k = decltype(c)::value % NP;
-                if (32 * k + lane < PIECES)
-                    v[rr][k] = *reinterpret_cast<const OPUS_LDS_ADDR fp32x4_t*>(
-                        s_out + ob + (8 * wave + r0 + rr) * OP + 16 * lane + 512 * k);
-            });
-            static_for<BATCH>([&](auto rc) {
-                constexpr int rr = decltype(rc)::value;
-                const int dr = __builtin_amdgcn_readlane(dest, 8 * wave + r0 + rr);
+        if constexpr (NG <= 2) {
+            static_for<8>([&](auto rc) {
+                const int row = 8 * wave + decltype(rc)::value;
+                const int dr = __builtin_amdgcn_readlane(dest, row);
                 if (dr >= 0) {
-                    fp32x4_t* dst = reinterpret_cast<fp32x4_t*>(
-                                        reinterpret_cast<char*>(kargs.ptr_partial) +
-                                        (long)dr * D * (F32 ? 4 : 2)) +
-                                    lane;
                     static_for<NP>([&](auto kc) {
                         constexpr int k = decltype(kc)::value;
                         if (32 * k + lane < PIECES)
-                            __builtin_nontemporal_store(v[rr][k], dst + 32 * k);
+                            async_store16<512 * k>(row_dst(dr), out_lds + ob + row * OP);
                     });
                 }
             });
-        });
+        } else {
+            static_for<2>([&](auto bc) {
+                constexpr int r0 = 4 * decltype(bc)::value;
+                fp32x4_t v[4][NP];
+                static_for<4 * NP>([&](auto c) {
+                    constexpr int rr = decltype(c)::value / NP, k = decltype(c)::value % NP;
+                    if (32 * k + lane < PIECES)
+                        v[rr][k] = *reinterpret_cast<const OPUS_LDS_ADDR fp32x4_t*>(
+                            s_out + ob + (8 * wave + r0 + rr) * OP + 16 * lane + 512 * k);
+                });
+                static_for<4>([&](auto rc) {
+                    constexpr int rr = decltype(rc)::value;
+                    const int dr = __builtin_amdgcn_readlane(dest, 8 * wave + r0 + rr);
+                    if (dr >= 0) {
+                        fp32x4_t* dst = reinterpret_cast<fp32x4_t*>(row_dst(dr));
+                        static_for<NP>([&](auto kc) {
+                            constexpr int k = decltype(kc)::value;
+                            if (32 * k + lane < PIECES)
+                                __builtin_nontemporal_store(v[rr][k], dst + 32 * k);
+                        });
+                    }
+                });
+            });
+        }
     };
 
     copy_block(0, 0);
@@ -231,6 +250,7 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         lds_barrier();   // half 1 staged
         store_half(1, OUT, dest1);
     }
+    if constexpr (NG <= 2) wait_async<0>();   // the last copies read LDS
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250

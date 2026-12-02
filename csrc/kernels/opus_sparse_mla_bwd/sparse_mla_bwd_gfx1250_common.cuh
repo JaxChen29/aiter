@@ -74,6 +74,18 @@ __device__ __forceinline__ void async_copy16(const void* g, unsigned lds) {
     (void)lds;
 #endif
 }
+// 16 B from LDS byte address lds to global address g (both per lane); IOFF moves both.
+template<int IOFF = 0>
+__device__ __forceinline__ void async_store16(void* g, unsigned lds) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_global_store_async_from_lds_b128(
+        (__attribute__((address_space(1))) i32x4_t*)(g),
+        (OPUS_LDS_ADDR i32x4_t*)(__UINTPTR_TYPE__)lds, IOFF, 0);
+#else
+    (void)g;
+    (void)lds;
+#endif
+}
 __device__ __forceinline__ unsigned lds_addr(const void* p) {
     return (unsigned)(__UINTPTR_TYPE__)p;
 }

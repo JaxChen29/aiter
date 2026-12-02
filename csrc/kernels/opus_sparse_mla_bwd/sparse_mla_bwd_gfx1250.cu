@@ -79,7 +79,7 @@ int dkv_partial_launch(const sparse_mla_bwd_dkv_partial_kargs& kargs, hipStream_
         hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 64, 2, F32>), grid, block, 0, s, kargs);
         break;
     case 96:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 96, 1, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 96, 2, F32>), grid, block, 0, s, kargs);
         break;
     case 128:
         hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 128, 1, F32>), grid, block, 0, s, kargs);
