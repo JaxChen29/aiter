@@ -6,15 +6,17 @@
 // wave, so the Q / dO fragments and the dQ accumulators stay in registers without pinning.  One
 // CTA = one token x 64 heads (the two halves of 65..128 heads are two CTAs, dq_cta<true>), 4 waves
 // of 32; wave w owns heads 16 w .. 16 w + 15.  NGR: the 16-head groups of the CTA that hold heads
-// < H; waves >= NGR (all padding heads) skip their S / dP, and nobody computes dQ of their groups.
+// < H; waves of groups >= NGR (all padding heads) skip their S / dP, and nobody computes dQ of
+// their groups.  With NGR <= 2 two waves share a group, wave w running the S / dP of group w / 2
+// for the 16-key half w % 2 of each tile, so that twice the waves split the S / dP.
 //
 // S^T = K Q^T and dP^T = V dO^T (keys on M, heads on N): a lane holds 8 keys of one head, so P / dS
 // need only per-lane LSE / delta, and the lane's 8 keys are one 16 B P / dS record
 // (record_offset).  The K slots of S / dP stand for the dims 16 g .. 16 g + 15 of a 32-dim step,
 // so a lane's K / Q / dO piece of a step is 32 contiguous bytes.  dQ: wave w owns column tiles x =
 // 4 i + w of all heads; the A operand of head group G (dS, 16 heads x 32 keys; the S^T C layout is
-// the dQ A layout) is what wave G wrote to the LDS exchange, the B operand (32 keys x 16 columns)
-// two transposed reads of the KV tile.
+// the dQ A layout) is what group G's S / dP wrote to the LDS exchange, the B operand (32 keys x 16
+// columns) two transposed reads of the KV tile.
 //
 // KV rows are gathered straight into LDS by async copies (16 B a lane, 4 rows x 128 B an
 // instruction, the immediate offset stepping both addresses through the row's lines), in 32-key
@@ -42,7 +44,7 @@ struct dq_layout {
     static constexpr int PITCH = T::QK_DIM * 2 + 16;   // KV row in LDS: 16 B mod 256 B
     static constexpr int TILE = 32 * PITCH;
     static constexpr int KV_BUFS = 5;
-    static constexpr int XCH = 4096;   // a dS exchange buffer: 4 waves x 1 KB
+    static constexpr int XCH = 4096;   // a dS exchange buffer: 4 head groups x 1 KB
     static constexpr int AUX = T::TOPK_MAX * 8 + 2 * XCH + 16;   // masks, rows, exchange, tail
     static constexpr int K_AHEAD = 16;   // K fragments read ahead of their WMMAs
 };
@@ -63,8 +65,11 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
 
     const int tid = opus::thread_id_x(), lane = tid % WAVE, g = lane / 16, lm = lane % 16;
     const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE);
+    // S / dP of the wave: head group grp, 16-key halves kh .. kh + NM - 1 of a tile
+    constexpr int NM = NGR <= 2 ? 1 : 2;
+    const int grp = NM == 1 ? wave / 2 : wave, kh = NM == 1 ? wave % 2 : 0;
     const int num_heads = kargs.num_heads, topk = kargs.topk, num_kv = kargs.num_kv;
-    const int head = head0 + 16 * wave + lm;
+    const int head = head0 + 16 * grp + lm;
     const bool head_valid = head < num_heads;
     const int rec_heads = TWO_CTAS ? record_heads(num_heads) : ((num_heads + 15) & ~15);
     const int* indices = kargs.ptr_indices + (long)token * topk;
@@ -119,7 +124,7 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     delta += opus::shfl(delta, lane ^ 16, WAVE);
     const float lse = kargs.ptr_lse[(long)token * kargs.lse_token_stride +
                                     (long)head_row * kargs.lse_head_stride];
-    if (kargs.ptr_delta && g == 0 && head_valid)
+    if (kargs.ptr_delta && g == 0 && kh == 0 && head_valid)
         kargs.ptr_delta[(long)token * num_heads + head] = delta;
     fp32x8_t acc[NGR][NI];
     static_for<NGR * NI>(
@@ -159,23 +164,23 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
 
     // ---- S / dP and softmax of tile t (KV buffer buf): exchange and records; `between` runs
     // after the first K fragment reads are issued ----
-    // K fragment f = 2 ks + m: key 16 m + lane % 16, dims 32 ks + 16 g .. + 15
-    const OPUS_LDS_ADDR char* k_lane = s_kv + lm * P + 32 * g;
+    // K fragment f = NM ks + m: key 16 (kh + m) + lane % 16, dims 32 ks + 16 g .. + 15
+    const OPUS_LDS_ADDR char* k_lane = s_kv + (16 * kh + lm) * P + 32 * g;
     auto sd_softmax = [&](int buf, int t, auto&& between) {
-        constexpr int NF = 2 * QKS, KA = LY::K_AHEAD;
-        const bool active = NGR == 4 || wave < NGR;
-        bf16x8_t p8[2] = {}, d8[2] = {};
-        fp32x8_t s[2], dp[2];
+        constexpr int NF = NM * QKS, KA = LY::K_AHEAD;
+        const bool active = NGR == 4 || grp < NGR;
+        bf16x8_t p8[NM] = {}, d8[NM] = {};
+        fp32x8_t s[NM], dp[NM];
         bf16x16_t kf[KA + 1];
         auto load_k = [&](auto fc) {
             constexpr int f = decltype(fc)::value;
-            const OPUS_LDS_ADDR char* kp = k_lane + buf + (f % 2) * 16 * P + 64 * (f / 2);
+            const OPUS_LDS_ADDR char* kp = k_lane + buf + (f % NM) * 16 * P + 64 * (f / NM);
             return join(lds_load16(kp), lds_load16(kp + 16));
         };
         if (active) {
-            static_for<2>([&](auto mc) {
+            static_for<NM>([&](auto mc) {
                 constexpr int m = decltype(mc)::value;
-                const OPUS_LDS_ADDR int* mk = s_mask + 32 * t + 16 * m + 8 * g;
+                const OPUS_LDS_ADDR int* mk = s_mask + 32 * t + 16 * (kh + m) + 8 * g;
                 const i32x4_t m0 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk);
                 const i32x4_t m1 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk + 4);
                 s[m] = __builtin_bit_cast(fp32x8_t,
@@ -189,14 +194,14 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
         __builtin_amdgcn_sched_barrier(0);
         if (active) {
             static_for<NF>([&](auto fc) {
-                constexpr int f = decltype(fc)::value, ks = f / 2, m = f % 2;
+                constexpr int f = decltype(fc)::value, ks = f / NM, m = f % NM;
                 if constexpr (f + KA < NF) kf[(f + KA) % (KA + 1)] = load_k(number<f + KA>{});
                 __builtin_amdgcn_sched_barrier(0);
                 s[m] = wmma(kf[f % (KA + 1)], q_frag[ks], s[m]);
                 if constexpr (ks < 16) dp[m] = wmma(kf[f % (KA + 1)], do_frag[ks], dp[m]);
                 __builtin_amdgcn_sched_barrier(0);
             });
-            static_for<2>([&](auto mc) {
+            static_for<NM>([&](auto mc) {
                 constexpr int m = decltype(mc)::value;
                 fp32x8_t pv, dv;
 #pragma unroll
@@ -208,13 +213,13 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
                 d8[m] = to_bf16x8(dv);
             });
         }
-        OPUS_LDS_ADDR char* xw = s_xch + (t & 1) * XCH + wave * 1024 + lane * 16;
-        *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(xw) = d8[0];
-        *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(xw + 512) = d8[1];
-        // records of keys 32 t + 16 m + 8 g ..: octet (t % 2) * 4 + 2 m + g of block t / 2
-        static_for<2>([&](auto mc) {
+        OPUS_LDS_ADDR char* xw = s_xch + (t & 1) * XCH + grp * 1024 + kh * 512 + lane * 16;
+        // records of keys 32 t + 16 h + 8 g .. (h = kh + m): octet (t % 2) * 4 + 2 h + g of block
+        // t / 2
+        static_for<NM>([&](auto mc) {
             constexpr int m = decltype(mc)::value;
-            const int os = ((t >> 1) * 64 + ((t & 1) * 4 + 2 * m) * 8) * rec_heads;
+            *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(xw + 512 * m) = d8[m];
+            const int os = ((t >> 1) * 64 + ((t & 1) * 4 + 2 * (kh + m)) * 8) * rec_heads;
             g_p.template store<8>(p8[m], rec_lane, os);
             g_ds.template store<8>(d8[m], rec_lane, os);
         });
