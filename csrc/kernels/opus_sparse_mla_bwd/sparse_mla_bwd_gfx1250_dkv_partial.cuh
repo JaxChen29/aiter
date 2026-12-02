@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+//
+// dkv_partial (K2') on gfx1250, every record width (16 .. 128 heads), the algorithm of the gfx950
+// kernels (sparse_mla_bwd_gfx950_dkv_partial*.cuh) on wave32 WMMA: one CTA = one token, 4 waves of
+// 32; swap-AB C'[d, key] = Q^T dS + dO^T P, the WMMA K dimension is the heads, in NG = HP / 32
+// groups (HP = the record heads).  Wave w owns the 8 latent 16-column tiles d = 128 w .. and rope
+// tile d = 512 + 16 w; its A fragments (Q^T / dO^T, 136 NG VGPRs) stay in registers for the whole
+// token (gfx1250 needs no pinning for them).  They come from the token's Q / dO rows, staged in LDS
+// one head group at a time, by transposed reads.
+// Per 64-key block: the P / dS records (sparse_mla_bwd_gfx1250_common.cuh record_offset) are
+// copied into LDS a block ahead by async copies; a B operand (32 heads x 16 keys) is two transposed
+// reads of them (8 lanes read 8 heads of one octet: 128 B), read one key tile ahead up to 64
+// heads.  A lane's C'
+// column is 8 consecutive d of one key: it is staged as 16 B (32 B with F32) in an LDS half (32
+// keys, rows padded to 16 B mod 256 B), and each half is stored as whole partial rows (512 B an
+// instruction), all 8 rows of a wave read from LDS before their stores, the rows of masked slots
+// skipped.  F32: partial rows in fp32 (the full-fp32 dKV mode).
+#pragma once
+#include "sparse_mla_bwd_gfx1250_common.cuh"
+
+namespace opus_sparse_mla_bwd::gfx1250 {
+
+template<class T, int HP, bool F32>
+struct dkv_partial_layout {
+    static constexpr int NG = (HP + 31) / 32;
+    static constexpr int QS = HP * 16 + 128;   // LDS octet row of a record tile: 128 B mod 256 B
+    static constexpr int RT = 8 * QS;          // record tile (one tensor, one block)
+    static constexpr int QP = T::QK_DIM * 2 + 16, DP = T::V_DIM * 2 + 16;   // staging rows
+    static constexpr int OP = T::QK_DIM * (F32 ? 4 : 2) + 16;               // output row
+    static constexpr int OUT = 32 * OP;                                     // a half block
+    static constexpr int STAGE = 32 * QP + 32 * DP;
+    static constexpr int OUT_SMEM = 2 * OUT > STAGE ? 2 * OUT : STAGE;
+    static constexpr int NQW = T::QK_DIM / 64;   // column tiles per wave
+};
+
+template<class T, int HP, int OCC, bool F32>
+__global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
+    sparse_mla_bwd_dkv_partial_kargs kargs) {
+    using LY = dkv_partial_layout<T, HP, F32>;
+    constexpr int NG = LY::NG, QS = LY::QS, RT = LY::RT, QP = LY::QP, DP = LY::DP, OP = LY::OP;
+    constexpr int OUT = LY::OUT, NQW = LY::NQW, D = T::QK_DIM;
+    // output halves (also the prologue staging) | [buf][ds | p] record tiles
+    __shared__ __attribute__((aligned(16))) char out_smem[LY::OUT_SMEM];
+    __shared__ __attribute__((aligned(16))) char rec_smem[4 * RT];
+    __shared__ int last_smem[4];
+    OPUS_LDS_ADDR char* s_out = (OPUS_LDS_ADDR char*)out_smem;
+    OPUS_LDS_ADDR char* s_rec = (OPUS_LDS_ADDR char*)rec_smem;
+    OPUS_LDS_ADDR int* s_last = (OPUS_LDS_ADDR int*)last_smem;
+
+    const int token = opus::block_id_x(), tid = opus::thread_id_x();
+    const int lane = tid % WAVE, g = lane / 16, lm = lane % 16;
+    const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE);
+    const int num_heads = kargs.num_heads, topk = kargs.topk;
+    const int* dest_tok = kargs.ptr_dest + (long)token * topk;
+    // tail-block skip: dest >= 0 exactly for the valid slots, so the blocks dq wrote run
+    {
+        constexpr int NIDX = T::TOPK_MAX / 128;
+        int dx[NIDX];
+#pragma unroll
+        for (int k = 0; k < NIDX; ++k) dx[k] = dest_tok[min(tid + 128 * k, topk - 1)];
+        tail_scan_put(dx, topk, s_last);
+    }
+
+    // ---- A fragments: Q^T / dO^T [16 d x 32 heads] per head group (heads >= H: zero rows) ----
+    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * kargs.q_token_stride,
+                               (unsigned)(((num_heads - 1) * kargs.q_head_stride + D) * 2));
+    auto g_do = opus::make_gmem(kargs.ptr_do + (long)token * kargs.do_token_stride,
+                                (unsigned)(((num_heads - 1) * kargs.do_head_stride + 512) * 2));
+    OPUS_LDS_ADDR char* s_q = s_out;
+    OPUS_LDS_ADDR char* s_do = s_out + 32 * QP;
+    // transposed reads: head row 8 g + lane % 8 (+ 16), d block d0 (lane % 16 < 8) or d0 + 8
+    const int a_lane = (8 * g + lane % 8), a_hi = 16 * ((lane / 8) % 2);
+    auto col = [&](int n) { return n < 8 ? 128 * wave + 16 * n : 512 + 16 * wave; };
+    bf16x16_t q_frag[NG][NQW], do_frag[NG][8];
+    static_for<NG>([&](auto gc) {
+        constexpr int gr = decltype(gc)::value;
+        if constexpr (gr > 0) {
+            wait_lds();
+            lds_barrier();   // the previous group's reads done
+        }
+        // 8 lanes stage a 128 B line of a row: row tid / 8 (+ 16), 16 B piece tid % 8
+#pragma unroll
+        for (int rp = 0; rp < 2; ++rp) {
+            const int r = tid / 8 + 16 * rp, h = 32 * gr + r;
+            const int qo = h < num_heads ? h * kargs.q_head_stride : OOB;
+            const int dO = h < num_heads ? h * kargs.do_head_stride : OOB;
+            static_for<T::ROW_LINES>([&](auto kc) {
+                constexpr int k = decltype(kc)::value;
+                const int c = 8 * k + tid % 8;
+                *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(s_q + r * QP + 16 * c) =
+                    g_q.template load<8>(qo + 8 * c);
+                if constexpr (k < 8)
+                    *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(s_do + r * DP + 16 * c) =
+                        g_do.template load<8>(dO + 8 * c);
+            });
+        }
+        wait_lds();
+        lds_barrier();
+        static_for<NQW>([&](auto nc) {
+            constexpr int n = decltype(nc)::value;
+            const OPUS_LDS_ADDR char* p = s_q + a_lane * QP + 2 * col(n) + a_hi;
+            q_frag[gr][n] = join(lds_tr_load(p), lds_tr_load(p + 16 * QP));
+            if constexpr (n < 8) {
+                const OPUS_LDS_ADDR char* pd = s_do + a_lane * DP + 2 * col(n) + a_hi;
+                do_frag[gr][n] = join(lds_tr_load(pd), lds_tr_load(pd + 16 * DP));
+            }
+        });
+    });
+    const int nblk = tail_scan_get(s_last);   // the staging barriers ordered tail_scan_put
+
+    // ---- record tiles: block b's dS and P into LDS buffer x (chunk c = octet * HP + head) ----
+    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + (long)token * topk * HP);
+    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + (long)token * topk * HP);
+    const unsigned rec_lds = lds_addr(rec_smem);
+    auto copy_block = [&](int b, int x) {
+        static_for<8 * HP / 128>([&](auto kc) {
+            const int c = tid + 128 * decltype(kc)::value, o = c / HP, h = c % HP;
+            const unsigned l = rec_lds + x * 2 * RT + o * QS + h * 16;
+            const long go = (long)b * 64 * HP * 2 + c * 16;
+            async_copy16(g_rds + go, l);
+            async_copy16(g_rp + go, l + RT);
+        });
+    };
+    // B lanes: head row 8 g + lane % 8 (+ 16) of the group, octet 2 kt + (lane / 8) % 2.  Heads >=
+    // HP of the last group read the group's first 16 again (finite; their A rows are zero).
+    const OPUS_LDS_ADDR char* b_lane = s_rec + (8 * g + lane % 8) * 16 + ((lane / 8) % 2) * QS;
+    // B operands (dS, P) of key tile kt (16 keys) of the block in record buffer x
+    struct b_ops {
+        bf16x16_t ds[NG], p[NG];
+    };
+    auto load_b = [&](int x, int kt, b_ops& bo) {
+        const OPUS_LDS_ADDR char* rb = b_lane + x * 2 * RT + 2 * kt * QS;
+        static_for<NG>([&](auto gc) {
+            constexpr int gr = decltype(gc)::value;
+            const OPUS_LDS_ADDR char* p = rb + 32 * gr * 16;
+            const bf16x8_t dlo = lds_tr_load(p), plo = lds_tr_load(p + RT);
+            if constexpr (32 * gr + 16 < HP) {
+                bo.ds[gr] = join(dlo, lds_tr_load(p + 256));
+                bo.p[gr] = join(plo, lds_tr_load(p + RT + 256));
+            } else {
+                bo.ds[gr] = join(dlo, dlo);
+                bo.p[gr] = join(plo, plo);
+            }
+        });
+    };
+    // key tile kt into output half ob, row 16 (kt % 2) + l
+    auto compute_tile = [&](int kt, int ob, const b_ops& bo) {
+        const bf16x16_t(&bds)[NG] = bo.ds;
+        const bf16x16_t(&bp)[NG] = bo.p;
+        OPUS_LDS_ADDR char* orow = s_out + ob + (16 * (kt % 2) + lm) * OP;
+        static_for<NQW>([&](auto nc) {
+            constexpr int n = decltype(nc)::value;
+            fp32x8_t c = {};
+            static_for<NG>([&](auto gc) {
+                c = wmma(q_frag[decltype(gc)::value][n], bds[decltype(gc)::value], c);
+            });
+            if constexpr (n < 8)
+                static_for<NG>([&](auto gc) {
+                    c = wmma(do_frag[decltype(gc)::value][n], bp[decltype(gc)::value], c);
+                });
+            // C' column: key 16 (kt % 2) + l % 16, d = col(n) + 8 g .. + 7
+            const int d = col(n) + 8 * g;
+            if constexpr (F32) {
+                *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d) =
+                    fp32x4_t{c[0], c[1], c[2], c[3]};
+                *reinterpret_cast<OPUS_LDS_ADDR fp32x4_t*>(orow + 4 * d + 16) =
+                    fp32x4_t{c[4], c[5], c[6], c[7]};
+            } else {
+                *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * d) = to_bf16x8(c);
+            }
+        });
+    };
+    // Up to 64 record heads (2 waves a SIMD) B is double-buffered and a wave's 8 rows are read from
+    // LDS in one batch; with 96 / 128 heads (408 / 544 VGPRs of A) single B sets and 4-row batches.
+    constexpr int NBO = NG <= 2 ? 2 : 1, BATCH = NG <= 2 ? 8 : 4;
+    // half hh (output half ob) to the partial rows: wave w stores rows 8 w .. 8 w + 7, lane l the
+    // 16 B pieces l + 32 k of a row, the LDS reads of a batch of rows first; masked slots (dest <
+    // 0) store nothing.  dest: lane l holds the block's slots l and 32 + l.
+    constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32;
+    auto store_half = [&](int hh, int ob, int dest) {
+        static_for<8 / BATCH>([&](auto bc) {
+            constexpr int r0 = decltype(bc)::value * BATCH;
+            fp32x4_t v[BATCH][NP];
+            static_for<BATCH * NP>([&](auto c) {
+                constexpr int rr = decltype(c)::value / NP, k = decltype(c)::value % NP;
+                if (32 * k + lane < PIECES)
+                    v[rr][k] = *reinterpret_cast<const OPUS_LDS_ADDR fp32x4_t*>(
+                        s_out + ob + (8 * wave + r0 + rr) * OP + 16 * lane + 512 * k);
+            });
+            static_for<BATCH>([&](auto rc) {
+                constexpr int rr = decltype(rc)::value;
+                const int dr = __builtin_amdgcn_readlane(dest, 8 * wave + r0 + rr);
+                if (dr >= 0) {
+                    fp32x4_t* dst = reinterpret_cast<fp32x4_t*>(
+                                        reinterpret_cast<char*>(kargs.ptr_partial) +
+                                        (long)dr * D * (F32 ? 4 : 2)) +
+                                    lane;
+                    static_for<NP>([&](auto kc) {
+                        constexpr int k = decltype(kc)::value;
+                        if (32 * k + lane < PIECES)
+                            __builtin_nontemporal_store(v[rr][k], dst + 32 * k);
+                    });
+                }
+            });
+        });
+    };
+
+    copy_block(0, 0);
+    for (int b = 0; b < nblk; ++b) {
+        const int x = b & 1;
+        async_lds_barrier();   // block b's records visible; buffer x ^ 1 and the halves free
+        if (b + 1 < nblk) copy_block(b + 1, x ^ 1);
+        const int dest0 = dest_tok[64 * b + lane], dest1 = dest_tok[64 * b + 32 + lane];
+        b_ops bo[NBO];
+        static_for<NBO>([&](auto c) { load_b(x, decltype(c)::value, bo[decltype(c)::value]); });
+        auto tile = [&](int kt, int ob) {
+            b_ops& cur = bo[kt % NBO];
+            if (NBO == 1 && kt > 0) load_b(x, kt, cur);
+            compute_tile(kt, ob, cur);
+            if (NBO == 2 && kt + 2 < 4) load_b(x, kt + 2, cur);
+        };
+        tile(0, 0);
+        tile(1, 0);
+        wait_lds();
+        lds_barrier();   // half 0 staged
+        store_half(0, 0, dest0);
+        tile(2, OUT);
+        tile(3, OUT);
+        wait_lds();
+        lds_barrier();   // half 1 staged
+        store_half(1, OUT, dest1);
+    }
+}
+
+}   // namespace opus_sparse_mla_bwd::gfx1250

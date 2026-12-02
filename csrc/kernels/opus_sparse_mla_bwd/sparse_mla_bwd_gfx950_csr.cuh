@@ -140,7 +140,11 @@ __global__ __launch_bounds__(CSR_BLOCK_SIZE) void csr_scatter_kernel(
                 const int rc = min(max(r[k][j], 0), num_kv - 1);
                 base[k][j] = blk[rc / CSR_OFFSETS_ROWS] + local[rc];
             }
+#if defined(__gfx1250__) || defined(__gfx1250_strict__)
+        opus::s_wait_loadcnt(0_I);
+#else
         opus::s_waitcnt_vmcnt(0_I);
+#endif
 #pragma unroll
         for (int k = 0; k < PF; ++k) {
             if (tb + k >= t1) break;   // uniform across the CTA

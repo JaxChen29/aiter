@@ -35,7 +35,7 @@ dKV alone, so that the latent cannot hide it; a second call must give bitwise th
               tokens (65280); explicit counts give near-equal chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
-Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 only.
+Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 and gfx1250.
 """
 
 import argparse
@@ -60,7 +60,7 @@ from aiter.test_mha_common import sparse_mla_dsv4_ref, sparse_mla_ref
 
 torch.set_default_device("cuda")
 
-SUPPORTED_GFX = ["gfx950"]
+SUPPORTED_GFX = ["gfx950", "gfx1250"]
 D_V = 512
 COS_TOL = 0.999
 # The absorbed MLA scale comes from the unabsorbed head: qk_nope 192 + qk_rope 64.
@@ -573,7 +573,9 @@ def summarize(name, rows):
 
 def main():
     if get_gfx() not in SUPPORTED_GFX:
-        aiter.logger.warning("sparse_mla_bwd: gfx950 only, got %s; skipping", get_gfx())
+        aiter.logger.warning(
+            "sparse_mla_bwd: gfx950 and gfx1250 only, got %s; skipping", get_gfx()
+        )
         return
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawTextHelpFormatter, description=__doc__

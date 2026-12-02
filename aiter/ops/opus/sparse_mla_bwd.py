@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sparse MLA training backward with a wide Q/K and a narrow V (OPUS, gfx950).
+"""Sparse MLA training backward with a wide Q/K and a narrow V (OPUS, gfx950 and gfx1250).
 
 The op is the absorbed MLA of DeepSeek-V3.2 / V4, GLM-5.x and Kimi-K3.1 DSA. All heads share one KV
 row per token: ``kv = [latent | rope]``. K is the full row. V is the latent only. For GLM-5.3 and
@@ -39,6 +39,9 @@ and, for 65..128 heads, dkv_partial are register-pinned kernels from the prebuil
 (csrc/kernels/opus_sparse_mla_bwd/build_co.sh), which the op requires; csr, dkv_reduce, dsink and
 dkv_partial for up to 64 heads are in the JIT module. Both hold the kernels of Q/K 576 and 512. The results are
 bitwise the same from run to run.
+
+On gfx1250 every kernel is in its own JIT module (``sparse_mla_bwd_gfx1250.cu``, wave32 WMMA, no code
+object), with the same pipeline and workspaces.
 """
 
 import functools
@@ -50,10 +53,14 @@ import torch
 import torch.nn.functional as F
 
 from ...jit.core import AITER_ASM_DIR, compile_ops
+from ...jit.utils.build_targets import base_gfx_arch
 from ...jit.utils.chip_info import get_gfx
 
 _NAME = "sparse_mla_bwd"
-_MODULE = "module_sparse_mla_bwd_opus"
+_MODULES = {
+    "gfx950": "module_sparse_mla_bwd_opus",
+    "gfx1250": "module_sparse_mla_bwd_opus_gfx1250",
+}
 _CO_FILE = "opus_sparse_mla_bwd_gfx950_pin.co"
 D_V = 512
 TOPK_ALIGN = 64  # the kernels walk the top-k slots in blocks of 64; the op pads with -1
@@ -76,9 +83,9 @@ HEAD_SPAN_MAX = (
 # == JIT stubs: signatures must match SPARSE_MLA_BWD_PYBIND (csrc/include/rocm_ops.hpp) exactly ==================
 # Device addresses and the stream go as ints, strides in elements; qk_dim picks the Q/K width (576 or
 # 512) at run time.
-def _make_ops():
+def _make_ops(module):
     def op(fc_name):
-        return compile_ops(_MODULE, fc_name=fc_name)
+        return compile_ops(module, fc_name=fc_name)
 
     @op("sparse_mla_bwd_load_co")
     def load_co(path: str) -> int: ...
@@ -233,8 +240,12 @@ _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
 
 @functools.cache
 def _ops():
-    """The module, with its code object (the register-pinned dq / dkv_partial) loaded once."""
-    ops = _make_ops()
+    """The module of the GPU; on gfx950 with its code object (the register-pinned dq /
+    dkv_partial) loaded once."""
+    arch = base_gfx_arch(get_gfx())
+    ops = _make_ops(_MODULES[arch])
+    if arch == "gfx1250":
+        return ops
     path = os.path.join(AITER_ASM_DIR, get_gfx(), "sparse_mla_bwd", _CO_FILE)
     if not os.path.exists(path):
         raise RuntimeError(f"{_NAME}: the code object {path} is missing")
@@ -657,8 +668,8 @@ def _sparse_mla_bwd_impl(
 ):
     """``sparse_mla_bwd`` with optional per-stage CUDA event timers (dict name -> [(start, end)])."""
     arch = get_gfx()
-    if arch != "gfx950":
-        raise RuntimeError(f"{_NAME} requires gfx950, got {arch}")
+    if base_gfx_arch(arch) not in _MODULES:
+        raise RuntimeError(f"{_NAME} requires gfx950 or gfx1250, got {arch}")
     T, H, d_qk, _, _, num_kv = _check_inputs(
         q,
         kv,
@@ -829,7 +840,7 @@ def sparse_mla_bwd(
         and a bf16 ``dkv`` are new contiguous tensors.
 
     Limits:
-        gfx950 only. bf16 only. H <= 128 per call. The bf16 ``kv`` rows must stay under 4 GiB
+        gfx950 and gfx1250. bf16 only. H <= 128 per call. The bf16 ``kv`` rows must stay under 4 GiB
         (num_kv * D_qk * 2 < 2**32: 3,728,270 rows at D_qk 576, 4,194,303 at 512).
     """
     return _sparse_mla_bwd_impl(

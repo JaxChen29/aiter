@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+//
+// Sparse MLA training backward on gfx1250 (MI450, bf16): the host entry points of
+// sparse_mla_bwd.h and the kernels, all built stock into the JIT module (there is no code object).
+// The pipeline, the launch shapes and the workspaces are those of gfx950 (sparse_mla_bwd.cu); the
+// P / dS records hold 8 keys instead of 4 (sparse_mla_bwd_gfx1250_common.cuh).  The CSR and d_sink
+// kernels are arch-neutral and shared with gfx950.
+#include <hip/hip_runtime.h>
+
+#include <atomic>
+#include <rocprim/rocprim.hpp>
+
+#include "sparse_mla_bwd.h"
+#include "sparse_mla_bwd_gfx950_csr.cuh"
+#include "sparse_mla_bwd_gfx950_dsink.cuh"
+#include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
+#include "sparse_mla_bwd_gfx1250_dkv_reduce.cuh"
+#include "sparse_mla_bwd_gfx1250_dq.cuh"
+
+#if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx1250__) || defined(__gfx1250_strict__))
+#error "sparse_mla_bwd_gfx1250.cu builds for gfx1250 only"
+#endif
+
+namespace {
+using namespace opus_sparse_mla_bwd;
+namespace g950 = opus_sparse_mla_bwd::gfx950;   // the shared CSR / d_sink kernels
+namespace g1250 = opus_sparse_mla_bwd::gfx1250;
+using d576_t = sparse_mla_bwd_traits<576>;
+using d512_t = sparse_mla_bwd_traits<512>;
+using bf16_t = opus::bf16_t;
+using fp32x4_t = opus::fp32x4_t;
+
+template<class P>
+P* ptr_of(int64_t a) {
+    return reinterpret_cast<P*>(static_cast<intptr_t>(a));
+}
+
+template<class T, bool TWO_CTAS>
+void dq_launch_ngr(const sparse_mla_bwd_dq_kargs& kargs, dim3 grid, int ngr, hipStream_t s) {
+    const dim3 block(128);
+    switch (ngr) {
+    case 1: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 1>), grid, block, 0, s, kargs); break;
+    case 2: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 2>), grid, block, 0, s, kargs); break;
+    case 3: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 3>), grid, block, 0, s, kargs); break;
+    default: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 4>), grid, block, 0, s, kargs);
+    }
+}
+
+// dq: one CTA of 64 heads per token up to 64 heads, else 2 CTAs per token on an XCD-paired 1D grid
+// (dq_cta); ngr: the 16-head groups of the (last) CTA that hold heads < H.
+template<class T>
+int dq_launch(const sparse_mla_bwd_dq_kargs& kargs, hipStream_t s) {
+    const int H = kargs.num_heads;
+    if (H <= 64) {
+        dq_launch_ngr<T, false>(kargs, dim3(kargs.num_tokens), (H + 15) / 16, s);
+    } else {
+        constexpr int XCDS = SPARSE_MLA_BWD_NUM_XCDS;
+        const dim3 grid((kargs.num_tokens + XCDS - 1) / XCDS * 2 * XCDS);
+        dq_launch_ngr<T, true>(kargs, grid, (H - 64 + 15) / 16, s);
+    }
+    return (int)hipGetLastError();
+}
+
+template<class T, bool F32>
+int dkv_partial_launch(const sparse_mla_bwd_dkv_partial_kargs& kargs, hipStream_t s) {
+    const dim3 grid(kargs.num_tokens), block(128);
+    switch (record_heads(kargs.num_heads)) {
+    case 16:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 16, 2, F32>), grid, block, 0, s, kargs);
+        break;
+    case 32:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 32, 2, F32>), grid, block, 0, s, kargs);
+        break;
+    case 48:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 48, 2, F32>), grid, block, 0, s, kargs);
+        break;
+    case 64:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 64, 2, F32>), grid, block, 0, s, kargs);
+        break;
+    case 96:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 96, 1, F32>), grid, block, 0, s, kargs);
+        break;
+    case 128:
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 128, 1, F32>), grid, block, 0, s, kargs);
+        break;
+    default: return SPARSE_MLA_BWD_ERR_HEADS;
+    }
+    return (int)hipGetLastError();
+}
+
+int64_t reduce_ctas(int64_t n_entries, int num_kv) {
+    return ((int64_t)num_kv + n_entries + g1250::REDUCE_CTA_ITEMS - 1) / g1250::REDUCE_CTA_ITEMS;
+}
+
+template<class T>
+int dkv_reduce_launch(const void* partial, const int* row_ptr, float* dkv, int dkv_stride,
+                      bf16_t* dkv_bf16, int num_kv, int accumulate, int partial_f32, float* ws,
+                      int64_t n_entries, hipStream_t s) {
+    const int ncta = (int)reduce_ctas(n_entries, num_kv);
+    fp32x4_t* piece = reinterpret_cast<fp32x4_t*>(ws);
+    int* meta = reinterpret_cast<int*>(ws + 2L * ncta * T::QK_DIM);
+    const dim3 block(g1250::WAVE * g1250::REDUCE_WAVES);
+    if (partial_f32)
+        hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, true>), dim3(ncta), block, 0, s, partial,
+                           row_ptr, dkv, dkv_stride, dkv_bf16, accumulate, num_kv, piece, meta);
+    else
+        hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, false>), dim3(ncta), block, 0, s, partial,
+                           row_ptr, dkv, dkv_stride, dkv_bf16, accumulate, num_kv, piece, meta);
+    hipLaunchKernelGGL((g1250::dkv_reduce_fix_kernel<T>), dim3((ncta + 3) / 4), dim3(128), 0, s,
+                       (const int*)meta, (const fp32x4_t*)piece, ncta, dkv, dkv_stride, dkv_bf16,
+                       accumulate);
+    return (int)hipGetLastError();
+}
+
+// Fallback CSR (num_kv > CSR_KV_MAX): rocPRIM radix sort on the low bit_width(num_kv) bits.
+int csr_bits(int num_kv) { return 32 - __builtin_clz((unsigned)num_kv); }
+void csr_parts(int num_tokens, int& tokens_per_part, int& num_parts) {
+    tokens_per_part = (num_tokens + 255) / 256;
+    num_parts = (num_tokens + tokens_per_part - 1) / tokens_per_part;
+}
+}   // namespace
+
+extern "C" {
+
+// gfx1250 builds every kernel into the module: there is no code object to load.
+int sparse_mla_bwd_load_co(const char*) { return 0; }
+int sparse_mla_bwd_co_loaded() { return 1; }
+
+int sparse_mla_bwd_record_heads(int num_heads) { return record_heads(num_heads); }
+
+int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse, int64_t indices,
+                      int64_t dq, int64_t p, int64_t ds, int64_t delta, int num_tokens,
+                      int num_heads, int topk, int num_kv, int qk_dim, float softmax_scale,
+                      int q_token_stride, int q_head_stride, int do_token_stride,
+                      int do_head_stride, int o_token_stride, int o_head_stride,
+                      int lse_token_stride, int lse_head_stride, int64_t stream) {
+    if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
+    if (topk > d576_t::TOPK_MAX || topk % d576_t::BLOCK_KEYS) return SPARSE_MLA_BWD_ERR_TOPK;
+    if (num_heads < 1 || num_heads > 128) return SPARSE_MLA_BWD_ERR_SHAPE;
+    if (num_kv < 1 || (int64_t)num_kv * qk_dim * 2 >= (int64_t(1) << 32))
+        return SPARSE_MLA_BWD_ERR_SHAPE;
+    const sparse_mla_bwd_dq_kargs kargs{ptr_of<const bf16_t>(q),
+                                        ptr_of<const bf16_t>(kv),
+                                        ptr_of<const bf16_t>(dout),
+                                        ptr_of<const bf16_t>(o),
+                                        ptr_of<const float>(lse),
+                                        ptr_of<const int>(indices),
+                                        ptr_of<bf16_t>(dq),
+                                        ptr_of<bf16_t>(p),
+                                        ptr_of<bf16_t>(ds),
+                                        num_tokens,
+                                        num_heads,
+                                        topk,
+                                        num_kv,
+                                        softmax_scale,
+                                        ptr_of<float>(delta),
+                                        q_token_stride,
+                                        q_head_stride,
+                                        do_token_stride,
+                                        do_head_stride,
+                                        o_token_stride,
+                                        o_head_stride,
+                                        lse_token_stride,
+                                        lse_head_stride};
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    return qk_dim == 576 ? dq_launch<d576_t>(kargs, s) : dq_launch<d512_t>(kargs, s);
+}
+
+int64_t sparse_mla_bwd_csr_ws_bytes(int num_kv) {
+    const int64_t nw = (num_kv + 3) / 4;
+    return 256 * nw * 4 + 256 * nw * 8 + nw * 16 + 4096;   // hist, off, local, blocksum
+}
+
+int64_t sparse_mla_bwd_csr_temp_bytes(int n, int num_kv) {
+    size_t bytes = 0;
+    (void)rocprim::radix_sort_pairs(
+        nullptr, bytes,
+        rocprim::make_transform_iterator((const int*)nullptr, g950::csr_sort_key{num_kv}),
+        (unsigned*)nullptr, rocprim::counting_iterator<int>(0), (int*)nullptr, n, 0,
+        csr_bits(num_kv));
+    return (int64_t)bytes;
+}
+
+int sparse_mla_bwd_csr_transpose(int64_t indices, int num_tokens, int topk, int num_kv,
+                                 int64_t dest, int64_t row_ptr, int64_t ws, int64_t stream) {
+    if (num_kv > g950::CSR_KV_MAX || num_tokens > g950::CSR_TOKENS_MAX || num_tokens <= 0 ||
+        topk > 2 * g950::CSR_BLOCK_SIZE)
+        return SPARSE_MLA_BWD_ERR_SHAPE;
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    int tokens_per_part, num_parts;
+    csr_parts(num_tokens, tokens_per_part, num_parts);
+    const int nw = (num_kv + 3) / 4;
+    unsigned* hist = ptr_of<unsigned>(ws);
+    unsigned* off = hist + (size_t)256 * nw;
+    int* local = (int*)(off + (size_t)256 * 2 * nw);
+    int* blocksum = local + 4 * (size_t)nw;
+    const int nblk = (nw + g950::CSR_OFFSETS_BLOCK_SIZE - 1) / g950::CSR_OFFSETS_BLOCK_SIZE;
+    static bool attr = false;
+    if (!attr) {
+        (void)hipFuncSetAttribute((const void*)g950::csr_count_kernel,
+                                  hipFuncAttributeMaxDynamicSharedMemorySize, g950::CSR_KV_MAX);
+        (void)hipFuncSetAttribute((const void*)g950::csr_scatter_kernel,
+                                  hipFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+        attr = true;
+    }
+    hipLaunchKernelGGL(g950::csr_count_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE), nw * 4,
+                       s, ptr_of<const int>(indices), num_tokens, topk, tokens_per_part, num_kv,
+                       hist);
+    hipLaunchKernelGGL(g950::csr_offsets_kernel, dim3(nblk), dim3(g950::CSR_OFFSETS_BLOCK_SIZE), 0,
+                       s, hist, num_parts, nw, off, local, blocksum);
+    hipLaunchKernelGGL(g950::csr_scatter_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE),
+                       nw * 8 + (nblk + 1) * 4, s, ptr_of<const int>(indices), num_tokens, topk,
+                       tokens_per_part, num_kv, off, (const int*)local, (const int*)blocksum,
+                       ptr_of<int>(row_ptr), ptr_of<int>(dest));
+    return (int)hipGetLastError();
+}
+
+int sparse_mla_bwd_csr_sort(int64_t indices, int n, int num_kv, int64_t keys, int64_t inv,
+                            int64_t row_ptr, int64_t temp, int64_t temp_bytes, int64_t dest,
+                            int64_t stream) {
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    size_t bytes = (size_t)temp_bytes;
+    hipError_t e = rocprim::radix_sort_pairs(
+        ptr_of<void>(temp), bytes,
+        rocprim::make_transform_iterator(ptr_of<const int>(indices), g950::csr_sort_key{num_kv}),
+        ptr_of<unsigned>(keys), rocprim::counting_iterator<int>(0), ptr_of<int>(inv), n, 0,
+        csr_bits(num_kv), s);
+    if (e != hipSuccess) return (int)e;
+    hipLaunchKernelGGL(g950::csr_row_ptr_kernel, dim3((n + 1 + 255) / 256), dim3(256), 0, s,
+                       ptr_of<const unsigned>(keys), n, num_kv, ptr_of<int>(row_ptr));
+    e = hipMemsetAsync(ptr_of<void>(dest), 0xff, (size_t)n * 4, s);
+    if (e != hipSuccess) return (int)e;
+    hipLaunchKernelGGL(g950::csr_dest_kernel, dim3((n + 255) / 256), dim3(256), 0, s,
+                       ptr_of<const int>(inv), ptr_of<const int>(row_ptr), num_kv,
+                       ptr_of<int>(dest));
+    return (int)hipGetLastError();
+}
+
+int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                               int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                               int topk, int qk_dim, int partial_f32, int q_token_stride,
+                               int q_head_stride, int do_token_stride, int do_head_stride,
+                               int64_t stream) {
+    if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
+    const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
+                                                 ptr_of<const bf16_t>(dout),
+                                                 ptr_of<const bf16_t>(p),
+                                                 ptr_of<const bf16_t>(ds),
+                                                 ptr_of<const int>(dest),
+                                                 ptr_of<void>(partial),
+                                                 ptr_of<void>(trash),
+                                                 num_tokens,
+                                                 num_heads,
+                                                 topk,
+                                                 q_token_stride,
+                                                 q_head_stride,
+                                                 do_token_stride,
+                                                 do_head_stride};
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    if (qk_dim == 576)
+        return partial_f32 ? dkv_partial_launch<d576_t, true>(kargs, s)
+                           : dkv_partial_launch<d576_t, false>(kargs, s);
+    return partial_f32 ? dkv_partial_launch<d512_t, true>(kargs, s)
+                       : dkv_partial_launch<d512_t, false>(kargs, s);
+}
+
+int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim) {
+    if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
+    const int64_t ncta = reduce_ctas(n_entries, num_kv);
+    return 2 * ncta + (2 * ncta + qk_dim - 1) / qk_dim;
+}
+
+int sparse_mla_bwd_dkv_reduce(int64_t partial, int64_t row_ptr, int64_t dkv, int64_t dkv_bf16,
+                              int num_kv, int qk_dim, int accumulate, int partial_f32, int64_t ws,
+                              int64_t n_entries, int dkv_stride, int64_t stream) {
+    if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
+    if (!dkv && (accumulate || !dkv_bf16)) return SPARSE_MLA_BWD_ERR_ARGS;
+    if (!ws || dkv_stride < qk_dim) return SPARSE_MLA_BWD_ERR_ARGS;
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    auto launch = [&](auto t) {
+        using T = decltype(t);
+        return dkv_reduce_launch<T>(ptr_of<const void>(partial), ptr_of<const int>(row_ptr),
+                                    ptr_of<float>(dkv), dkv_stride, ptr_of<bf16_t>(dkv_bf16),
+                                    num_kv, accumulate, partial_f32, ptr_of<float>(ws), n_entries,
+                                    s);
+    };
+    return qk_dim == 576 ? launch(d576_t{}) : launch(d512_t{});
+}
+
+int64_t sparse_mla_bwd_dsink_ws_bytes(int num_heads) {
+    return (int64_t)g950::DSINK_CTAS * ((num_heads + 3) & ~3) * 4;
+}
+
+// The launch takes ticket slot k % DSINK_SLOTS for its k-th call (dsink_kernel).
+int sparse_mla_bwd_dsink(int64_t sink, int64_t lse, int64_t delta, int num_tokens, int num_heads,
+                         int64_t d_sink, int64_t ws, int lse_token_stride, int lse_head_stride,
+                         int64_t stream) {
+    if (num_heads < 1 || num_heads > 128 || num_tokens < 1) return SPARSE_MLA_BWD_ERR_SHAPE;
+    static std::atomic<unsigned> next{0};
+    const int slot = (int)(next.fetch_add(1, std::memory_order_relaxed) % g950::DSINK_SLOTS);
+    const int tpc = (num_tokens + g950::DSINK_CTAS - 1) / g950::DSINK_CTAS,
+              ncta = (num_tokens + tpc - 1) / tpc;
+    hipLaunchKernelGGL(g950::dsink_kernel, dim3(ncta), dim3(g950::DSINK_THREADS), 0,
+                       ptr_of<ihipStream_t>(stream), ptr_of<const float>(sink),
+                       ptr_of<const float>(lse), lse_token_stride, lse_head_stride,
+                       ptr_of<const float>(delta), num_tokens, num_heads, tpc, ptr_of<float>(ws),
+                       ptr_of<float>(d_sink), slot);
+    return (int)hipGetLastError();
+}
+
+}   // extern "C"
