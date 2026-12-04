@@ -26,12 +26,22 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
     __shared__ int wsum[UNION_THREADS / WAVE], ndup;
     const int item = opus::block_id_x(), tid = opus::thread_id_x();
     const int lane = tid % WAVE, w = tid / WAVE, nw = (num_kv + 3) / 4;
+    // the thread's slots first, all loads in flight under the map's zeroing (a load per atomic
+    // waited for each load)
+    constexpr int SPT = UNION_SLOTS / UNION_THREADS;
+    const int* ix = idx + (long)item * g * topk;
+    int rs[SPT];
+#pragma unroll
+    for (int k = 0; k < SPT; ++k) {
+        const int e = tid + k * UNION_THREADS;
+        rs[k] = e < g * topk ? ix[e] : -1;
+    }
     for (int i = tid; i < nw; i += UNION_THREADS) map[i] = 0;
     if (tid == 0) ndup = 0;
     __syncthreads();
-    const int* ix = idx + (long)item * g * topk;
-    for (int e = tid; e < g * topk; e += UNION_THREADS) {
-        const int r = ix[e], i = e / topk;
+#pragma unroll
+    for (int k = 0; k < SPT; ++k) {
+        const int e = tid + k * UNION_THREADS, r = rs[k], i = e / topk;
         const unsigned bit = (1u << i) << (8 * (r & 3));
         if ((unsigned)r < (unsigned)num_kv && (atomicOr(&map[r >> 2], bit) & bit))
             dup[atomicAdd(&ndup, 1)] = 8 * r + i;
