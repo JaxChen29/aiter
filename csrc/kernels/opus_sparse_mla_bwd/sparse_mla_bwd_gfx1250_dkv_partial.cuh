@@ -72,6 +72,22 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     if (last < 0) return;   // no valid slot (the empty segments of union items)
     const int nblk = __builtin_amdgcn_readfirstlane(last + 1);
 
+    // ---- record tiles: block b's dS and P into LDS buffer x (chunk c = octet * HP + head);
+    // block 0's copies run under the A fragments' staging ----
+    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + (long)token * topk * HP);
+    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + (long)token * topk * HP);
+    const unsigned rec_lds = lds_addr(rec_smem);
+    auto copy_block = [&](int b, int x) {
+        static_for<8 * HP / 128>([&](auto kc) {
+            const int c = tid + 128 * decltype(kc)::value, o = c / HP, h = c % HP;
+            const unsigned l = rec_lds + x * 2 * RT + o * QS + h * 16;
+            const long go = (long)b * 64 * HP * 2 + c * 16;
+            async_copy16(g_rds + go, l);
+            async_copy16(g_rp + go, l + RT);
+        });
+    };
+    copy_block(0, 0);
+
     // ---- A fragments: Q^T / dO^T [16 d x 32 heads] per head group (heads >= H: zero rows) ----
     auto g_q = opus::make_gmem(kargs.ptr_q + (long)qt * kargs.q_token_stride,
                                (unsigned)(((num_heads - 1) * kargs.q_head_stride + D) * 2));
@@ -117,19 +133,6 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             }
         });
     });
-    // ---- record tiles: block b's dS and P into LDS buffer x (chunk c = octet * HP + head) ----
-    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + (long)token * topk * HP);
-    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + (long)token * topk * HP);
-    const unsigned rec_lds = lds_addr(rec_smem);
-    auto copy_block = [&](int b, int x) {
-        static_for<8 * HP / 128>([&](auto kc) {
-            const int c = tid + 128 * decltype(kc)::value, o = c / HP, h = c % HP;
-            const unsigned l = rec_lds + x * 2 * RT + o * QS + h * 16;
-            const long go = (long)b * 64 * HP * 2 + c * 16;
-            async_copy16(g_rds + go, l);
-            async_copy16(g_rp + go, l + RT);
-        });
-    };
     // B lanes: head row 8 g + lane % 8 (+ 16) of the group, octet 2 kt + (lane / 8) % 2.  Heads >=
     // HP of the last group read the group's first 16 again (finite; their A rows are zero).
     const OPUS_LDS_ADDR char* b_lane = s_rec + (8 * g + lane % 8) * 16 + ((lane / 8) % 2) * QS;
@@ -243,9 +246,10 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     // Async ops of block b, in order: the record copies of block b + 1 (CB a wave), the stores of
     // half 0 and of half 1 (SH each, async stores).  Block b waits for its records and the stores of
     // half 0 of block b - 1 at its top, and for the stores of half 1 of block b - 1 before it writes
-    // half 1, so that those run under its first WMMAs.
+    // half 1, so that those run under its first WMMAs.  A block's dest values are read a block
+    // ahead.
     constexpr int CB = 2 * (8 * HP / 128);
-    copy_block(0, 0);
+    int dn0 = dest_tok[lane], dn1 = dest_tok[32 + lane];
     for (int b = 0; b < nblk; ++b) {
         const int x = b & 1;
         const bool next = b + 1 < nblk;
@@ -253,8 +257,12 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         else wait_async<0>();
         wait_lds();
         lds_barrier();   // block b's records visible; buffer x ^ 1 and half 0 free
-        if (next) copy_block(b + 1, x ^ 1);
-        const int dest0 = dest_tok[64 * b + lane], dest1 = dest_tok[64 * b + 32 + lane];
+        const int dest0 = dn0, dest1 = dn1;
+        if (next) {
+            copy_block(b + 1, x ^ 1);
+            dn0 = dest_tok[64 * (b + 1) + lane];
+            dn1 = dest_tok[64 * (b + 1) + 32 + lane];
+        }
         b_ops bo[NBO];
         static_for<NBO>([&](auto c) { load_b(x, decltype(c)::value, bo[decltype(c)::value]); });
         auto tile = [&](int kt, int ob) {
