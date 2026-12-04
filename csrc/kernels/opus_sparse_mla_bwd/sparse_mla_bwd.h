@@ -44,6 +44,28 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
                       int do_head_stride, int o_token_stride, int o_head_stride,
                       int lse_token_stride, int lse_head_stride, int64_t stream);
 
+// Union items (gfx1250; gfx950 returns SPARSE_MLA_BWD_ERR_ARGS): an item is g consecutive tokens,
+// its list the union of their top-k lists.  union: the lists of num_items items (indices
+// [num_items * g, topk]) into uidx (int32, -1 past the length) and umask (the item's tokens per
+// entry, bit i: token i) [num_items, lp], lengths into ulen [num_items]; num_kv <= 81600, lp a
+// multiple of 64 >= g * topk, g * topk <= 16384.  dq_union: dq of num_tokens items as tokens of
+// num_heads = g * tok_heads heads over the lists (topk = lp <= 16384); tok_heads 0 is dq.
+// dkv_partial_seg: dkv_partial whose token t takes the Q / dO rows of t / seg.
+int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_kv, int lp,
+                         int64_t uidx, int64_t umask, int64_t ulen, int64_t stream);
+int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse,
+                            int64_t indices, int64_t dq, int64_t p, int64_t ds, int64_t delta,
+                            int num_tokens, int num_heads, int topk, int num_kv, int qk_dim,
+                            float softmax_scale, int q_token_stride, int q_head_stride,
+                            int do_token_stride, int do_head_stride, int o_token_stride,
+                            int o_head_stride, int lse_token_stride, int lse_head_stride,
+                            int64_t umask, int64_t ulen, int tok_heads, int64_t stream);
+int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                   int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                                   int topk, int qk_dim, int partial_f32, int q_token_stride,
+                                   int q_head_stride, int do_token_stride, int do_head_stride,
+                                   int seg, int64_t stream);
+
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
 // 1].  The transposition (num_kv <= 81600, tokens <= 65280) needs csr_ws_bytes of workspace; the
 // radix-sort fallback needs keys / inv [n] int32 and csr_temp_bytes of temporary storage.

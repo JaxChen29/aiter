@@ -17,6 +17,7 @@
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 #include "sparse_mla_bwd_gfx1250_dkv_reduce.cuh"
 #include "sparse_mla_bwd_gfx1250_dq.cuh"
+#include "sparse_mla_bwd_gfx1250_union.cuh"
 
 #if defined(__HIP_DEVICE_COMPILE__) && !(defined(__gfx1250__) || defined(__gfx1250_strict__))
 #error "sparse_mla_bwd_gfx1250.cu builds for gfx1250 only"
@@ -36,53 +37,71 @@ P* ptr_of(int64_t a) {
     return reinterpret_cast<P*>(static_cast<intptr_t>(a));
 }
 
-template<class T, bool TWO_CTAS>
-void dq_launch_ngr(const sparse_mla_bwd_dq_kargs& kargs, dim3 grid, int ngr, hipStream_t s) {
+template<class T, bool TWO_CTAS, bool UNION>
+void dq_launch_ngr(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_args& u, dim3 grid,
+                   int ngr, hipStream_t s) {
     const dim3 block(128);
     switch (ngr) {
-    case 1: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 1>), grid, block, 0, s, kargs); break;
-    case 2: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 2>), grid, block, 0, s, kargs); break;
-    case 3: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 3>), grid, block, 0, s, kargs); break;
-    default: hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 4>), grid, block, 0, s, kargs);
+    case 1:
+        hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 1, UNION>), grid, block, 0, s, kargs, u);
+        break;
+    case 2:
+        hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 2, UNION>), grid, block, 0, s, kargs, u);
+        break;
+    case 3:
+        hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 3, UNION>), grid, block, 0, s, kargs, u);
+        break;
+    default:
+        hipLaunchKernelGGL((g1250::dq_kernel<T, TWO_CTAS, 4, UNION>), grid, block, 0, s, kargs, u);
     }
 }
 
 // dq: one CTA of 64 heads per token up to 64 heads, else 2 CTAs per token on an XCD-paired 1D grid
-// (dq_cta); ngr: the 16-head groups of the (last) CTA that hold heads < H.
+// (dq_cta); ngr: the 16-head groups of the (last) CTA that hold heads < H.  Union items
+// (u.tok_heads > 0): one CTA per item.
 template<class T>
-int dq_launch(const sparse_mla_bwd_dq_kargs& kargs, hipStream_t s) {
+int dq_launch(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_args& u,
+              hipStream_t s) {
     const int H = kargs.num_heads;
-    if (H <= 64) {
-        dq_launch_ngr<T, false>(kargs, dim3(kargs.num_tokens), (H + 15) / 16, s);
+    if (u.tok_heads) {
+        dq_launch_ngr<T, false, true>(kargs, u, dim3(kargs.num_tokens), (H + 15) / 16, s);
+    } else if (H <= 64) {
+        dq_launch_ngr<T, false, false>(kargs, u, dim3(kargs.num_tokens), (H + 15) / 16, s);
     } else {
         constexpr int XCDS = SPARSE_MLA_BWD_NUM_XCDS;
         const dim3 grid((kargs.num_tokens + XCDS - 1) / XCDS * 2 * XCDS);
-        dq_launch_ngr<T, true>(kargs, grid, (H - 64 + 15) / 16, s);
+        dq_launch_ngr<T, true, false>(kargs, u, grid, (H - 64 + 15) / 16, s);
     }
     return (int)hipGetLastError();
 }
 
 template<class T, bool F32>
-int dkv_partial_launch(const sparse_mla_bwd_dkv_partial_kargs& kargs, hipStream_t s) {
+int dkv_partial_launch(const sparse_mla_bwd_dkv_partial_kargs& kargs, int seg, hipStream_t s) {
     const dim3 grid(kargs.num_tokens), block(128);
     switch (record_heads(kargs.num_heads)) {
     case 16:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 16, 2, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 16, 2, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     case 32:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 32, 2, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 32, 2, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     case 48:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 48, 2, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 48, 2, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     case 64:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 64, 2, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 64, 2, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     case 96:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 96, 2, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 96, 2, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     case 128:
-        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 128, 1, F32>), grid, block, 0, s, kargs);
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<T, 128, 1, F32>), grid, block, 0, s, kargs,
+                           seg);
         break;
     default: return SPARSE_MLA_BWD_ERR_HEADS;
     }
@@ -135,9 +154,30 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
                       int q_token_stride, int q_head_stride, int do_token_stride,
                       int do_head_stride, int o_token_stride, int o_head_stride,
                       int lse_token_stride, int lse_head_stride, int64_t stream) {
+    return sparse_mla_bwd_dq_union(q, kv, dout, o, lse, indices, dq, p, ds, delta, num_tokens,
+                                   num_heads, topk, num_kv, qk_dim, softmax_scale, q_token_stride,
+                                   q_head_stride, do_token_stride, do_head_stride, o_token_stride,
+                                   o_head_stride, lse_token_stride, lse_head_stride, 0, 0, 0,
+                                   stream);
+}
+
+// dq of union items (sparse_mla_bwd_gfx1250_union.cuh): num_tokens items of num_heads = g H <= 64
+// rows, indices / umask the union lists of topk <= 8 * 2048 entries, ulen their lengths; with
+// tok_heads = 0 the dq of tokens.
+int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse,
+                            int64_t indices, int64_t dq, int64_t p, int64_t ds, int64_t delta,
+                            int num_tokens, int num_heads, int topk, int num_kv, int qk_dim,
+                            float softmax_scale, int q_token_stride, int q_head_stride,
+                            int do_token_stride, int do_head_stride, int o_token_stride,
+                            int o_head_stride, int lse_token_stride, int lse_head_stride,
+                            int64_t umask, int64_t ulen, int tok_heads, int64_t stream) {
+    const g1250::dq_union_args u{ptr_of<const unsigned char>(umask), ptr_of<const int>(ulen),
+                                 tok_heads};
     if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
-    if (topk > d576_t::TOPK_MAX || topk % d576_t::BLOCK_KEYS) return SPARSE_MLA_BWD_ERR_TOPK;
-    if (num_heads < 1 || num_heads > 128) return SPARSE_MLA_BWD_ERR_SHAPE;
+    if (topk > (tok_heads ? 8 : 1) * d576_t::TOPK_MAX || topk % d576_t::BLOCK_KEYS)
+        return SPARSE_MLA_BWD_ERR_TOPK;
+    if (num_heads < 1 || num_heads > (tok_heads ? 64 : 128)) return SPARSE_MLA_BWD_ERR_SHAPE;
+    if (tok_heads && (!umask || !ulen)) return SPARSE_MLA_BWD_ERR_ARGS;
     if (num_kv < 1 || (int64_t)num_kv * qk_dim * 2 >= (int64_t(1) << 32))
         return SPARSE_MLA_BWD_ERR_SHAPE;
     const sparse_mla_bwd_dq_kargs kargs{ptr_of<const bf16_t>(q),
@@ -164,7 +204,20 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
                                         lse_token_stride,
                                         lse_head_stride};
     const hipStream_t s = ptr_of<ihipStream_t>(stream);
-    return qk_dim == 576 ? dq_launch<d576_t>(kargs, s) : dq_launch<d512_t>(kargs, s);
+    return qk_dim == 576 ? dq_launch<d576_t>(kargs, u, s) : dq_launch<d512_t>(kargs, u, s);
+}
+
+// The union lists of num_items items of g tokens (indices [num_items * g, topk]) into uidx /
+// umask [num_items, lp] and ulen [num_items].
+int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_kv, int lp,
+                         int64_t uidx, int64_t umask, int64_t ulen, int64_t stream) {
+    if (g < 2 || g > 8 || num_kv > g1250::UNION_KV_MAX || lp % d576_t::BLOCK_KEYS ||
+        lp < g * topk || g * topk > g1250::UNION_SLOTS)
+        return SPARSE_MLA_BWD_ERR_SHAPE;
+    hipLaunchKernelGGL(g1250::union_kernel, dim3(num_items), dim3(g1250::UNION_THREADS), 0,
+                       ptr_of<ihipStream_t>(stream), ptr_of<const int>(indices), g, topk, num_kv,
+                       lp, ptr_of<int>(uidx), ptr_of<unsigned char>(umask), ptr_of<int>(ulen));
+    return (int)hipGetLastError();
 }
 
 int64_t sparse_mla_bwd_csr_ws_bytes(int num_kv) {
@@ -242,7 +295,21 @@ int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, i
                                int topk, int qk_dim, int partial_f32, int q_token_stride,
                                int q_head_stride, int do_token_stride, int do_head_stride,
                                int64_t stream) {
+    return sparse_mla_bwd_dkv_partial_seg(q, dout, p, ds, dest, partial, trash, num_tokens,
+                                          num_heads, topk, qk_dim, partial_f32, q_token_stride,
+                                          q_head_stride, do_token_stride, do_head_stride, 1,
+                                          stream);
+}
+
+// dkv_partial with seg tokens per Q / dO row set: token t takes the rows of t / seg (the segments
+// of a union item).
+int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                   int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                                   int topk, int qk_dim, int partial_f32, int q_token_stride,
+                                   int q_head_stride, int do_token_stride, int do_head_stride,
+                                   int seg, int64_t stream) {
     if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
+    if (seg < 1) return SPARSE_MLA_BWD_ERR_ARGS;
     const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
                                                  ptr_of<const bf16_t>(dout),
                                                  ptr_of<const bf16_t>(p),
@@ -259,10 +326,10 @@ int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, i
                                                  do_head_stride};
     const hipStream_t s = ptr_of<ihipStream_t>(stream);
     if (qk_dim == 576)
-        return partial_f32 ? dkv_partial_launch<d576_t, true>(kargs, s)
-                           : dkv_partial_launch<d576_t, false>(kargs, s);
-    return partial_f32 ? dkv_partial_launch<d512_t, true>(kargs, s)
-                       : dkv_partial_launch<d512_t, false>(kargs, s);
+        return partial_f32 ? dkv_partial_launch<d576_t, true>(kargs, seg, s)
+                           : dkv_partial_launch<d576_t, false>(kargs, seg, s);
+    return partial_f32 ? dkv_partial_launch<d512_t, true>(kargs, seg, s)
+                       : dkv_partial_launch<d512_t, false>(kargs, seg, s);
 }
 
 int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim) {

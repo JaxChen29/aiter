@@ -34,9 +34,10 @@ struct dkv_partial_layout {
     static constexpr int NQW = T::QK_DIM / 64;   // column tiles per wave
 };
 
+// seg: tokens per Q / dO row set (the segments of a union item, sparse_mla_bwd_gfx1250_union.cuh)
 template<class T, int HP, int OCC, bool F32>
 __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
-    sparse_mla_bwd_dkv_partial_kargs kargs) {
+    sparse_mla_bwd_dkv_partial_kargs kargs, int seg) {
     using LY = dkv_partial_layout<T, HP, F32>;
     constexpr int NG = LY::NG, QS = LY::QS, RT = LY::RT, QP = LY::QP, DP = LY::DP, OP = LY::OP;
     constexpr int OUT = LY::OUT, NQW = LY::NQW, D = T::QK_DIM;
@@ -61,11 +62,17 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         for (int k = 0; k < NIDX; ++k) dx[k] = dest_tok[min(tid + 128 * k, topk - 1)];
         tail_scan_put(dx, topk, s_last);
     }
+    wait_lds();
+    lds_barrier();
+    const int last = max(max(s_last[0], s_last[1]), max(s_last[2], s_last[3]));
+    if (last < 0) return;   // no valid slot (the empty segments of union items)
+    const int nblk = __builtin_amdgcn_readfirstlane(last + 1);
 
     // ---- A fragments: Q^T / dO^T [16 d x 32 heads] per head group (heads >= H: zero rows) ----
-    auto g_q = opus::make_gmem(kargs.ptr_q + (long)token * kargs.q_token_stride,
+    const int qt = token / seg;
+    auto g_q = opus::make_gmem(kargs.ptr_q + (long)qt * kargs.q_token_stride,
                                (unsigned)(((num_heads - 1) * kargs.q_head_stride + D) * 2));
-    auto g_do = opus::make_gmem(kargs.ptr_do + (long)token * kargs.do_token_stride,
+    auto g_do = opus::make_gmem(kargs.ptr_do + (long)qt * kargs.do_token_stride,
                                 (unsigned)(((num_heads - 1) * kargs.do_head_stride + 512) * 2));
     OPUS_LDS_ADDR char* s_q = s_out;
     OPUS_LDS_ADDR char* s_do = s_out + 32 * QP;
@@ -107,8 +114,6 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             }
         });
     });
-    const int nblk = tail_scan_get(s_last);   // the staging barriers ordered tail_scan_put
-
     // ---- record tiles: block b's dS and P into LDS buffer x (chunk c = octet * HP + head) ----
     const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + (long)token * topk * HP);
     const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + (long)token * topk * HP);

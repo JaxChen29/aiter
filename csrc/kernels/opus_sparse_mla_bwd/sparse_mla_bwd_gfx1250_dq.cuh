@@ -44,28 +44,34 @@
 
 namespace opus_sparse_mla_bwd::gfx1250 {
 
-template<class T>
+template<class T, bool UNION>
 struct dq_layout {
     static constexpr int PITCH = T::QK_DIM * 2 + 16;   // KV row in LDS: 16 B mod 256 B
     static constexpr int TILE = 32 * PITCH;
     static constexpr int KV_BUFS = 5;
     static constexpr int XCH = 4096;   // a dS exchange buffer: 4 head groups x 1 KB
-    static constexpr int AUX = T::TOPK_MAX * 8 + 2 * XCH + 16;   // masks, rows, exchange, tail
+    // the top-k in LDS: a token's mask words and gather offsets, or a union list of up to CAP
+    // entries as raw indices and token bits; then the exchange and the tail slots
+    static constexpr int CAP = UNION ? 8 * T::TOPK_MAX : T::TOPK_MAX;
+    static constexpr int AUX = CAP * (UNION ? 5 : 8) + 2 * XCH + 16;
     static constexpr int KG = 6;   // K fragments per group of the S / dP chains (QK_STEPS / 3)
 };
 
-template<class T, bool TWO_CTAS, int NGR>
-__device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, int token,
-                                        int head0, char* kv_smem, char* aux_smem) {
-    using LY = dq_layout<T>;
+template<class T, bool TWO_CTAS, int NGR, bool UNION>
+__device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs,
+                                        const dq_union_args& uargs, int token, int head0,
+                                        char* kv_smem, char* aux_smem) {
+    using LY = dq_layout<T, UNION>;
     constexpr int D = T::QK_DIM, QKS = T::QK_STEPS, NI = D / 64, NL = T::ROW_LINES;
     constexpr int P = LY::PITCH, TILE = LY::TILE, XCH = LY::XCH, NB = LY::KV_BUFS;
     constexpr int NIDX = T::TOPK_MAX / 128;
     OPUS_LDS_ADDR char* s_kv = (OPUS_LDS_ADDR char*)kv_smem;
-    // key masks (the bits of 0.f or -inf), gather byte offsets, dS exchange, tail slots
+    // key masks (the bits of 0.f or -inf) and gather byte offsets; union items: raw indices (in
+    // s_mask) and token bits (s_um)
     OPUS_LDS_ADDR int* s_mask = (OPUS_LDS_ADDR int*)aux_smem;
-    OPUS_LDS_ADDR unsigned* s_row = (OPUS_LDS_ADDR unsigned*)(s_mask + T::TOPK_MAX);
-    OPUS_LDS_ADDR char* s_xch = (OPUS_LDS_ADDR char*)(s_row + T::TOPK_MAX);
+    OPUS_LDS_ADDR unsigned* s_row = (OPUS_LDS_ADDR unsigned*)(s_mask + LY::CAP);
+    const OPUS_LDS_ADDR unsigned char* s_um = (OPUS_LDS_ADDR unsigned char*)(s_mask + LY::CAP);
+    OPUS_LDS_ADDR char* s_xch = (OPUS_LDS_ADDR char*)aux_smem + LY::CAP * (UNION ? 5 : 8);
     OPUS_LDS_ADDR int* s_last = (OPUS_LDS_ADDR int*)(s_xch + 2 * XCH);
 
     const int tid = opus::thread_id_x(), lane = tid % WAVE, g = lane / 16, lm = lane % 16;
@@ -78,6 +84,7 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     const bool head_valid = head < num_heads;
     const int rec_heads = TWO_CTAS ? record_heads(num_heads) : ((num_heads + 15) & ~15);
     const int* indices = kargs.ptr_indices + (long)token * topk;
+    const int tok = UNION ? head / uargs.tok_heads : 0;   // the lane's token in a union item
 
     // ---- gather: lane piece 16 B (lane % 8) of a 128 B line of key 8 (lane / 8) + 4 h + wave ----
     // A slot outside [0, num_kv) gathers row 0 (async copies have no range check); its -inf mask
@@ -134,7 +141,17 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     fp32x8_t acc[NGR][NI];
     static_for<NGR * NI>(
         [&](auto c) { acc[decltype(c)::value / NI][decltype(c)::value % NI] = fp32x8_t{}; });
-    {
+    int num_tiles_run;
+    if constexpr (UNION) {
+        // the list (whole 64-key blocks, -1 and no token bits past its length) into LDS
+        num_tiles_run = max(2, 2 * ((uargs.ptr_ulen[token] + 63) / 64));
+        const char* gi = reinterpret_cast<const char*>(indices);
+        const char* gm = reinterpret_cast<const char*>(uargs.ptr_umask + (long)token * topk);
+        const unsigned li = lds_addr(aux_smem), lm8 = li + LY::CAP * 4;
+        for (int b = 16 * tid; b < 128 * num_tiles_run; b += 2048) async_copy16(gi + b, li + b);
+        for (int b = 16 * tid; b < 32 * num_tiles_run; b += 2048) async_copy16(gm + b, lm8 + b);
+        wait_async<0>();
+    } else {
         int slots[NIDX];
 #pragma unroll
         for (int k = 0; k < NIDX; ++k) {
@@ -165,7 +182,7 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     const int rec_lane = head < rec_heads ? (head + g * rec_heads) * 8 : OOB;
     wait_lds();
     lds_barrier();   // masks, rows and tail slots in LDS
-    const int num_tiles_run = 2 * tail_scan_get(s_last);
+    if constexpr (!UNION) num_tiles_run = 2 * tail_scan_get(s_last);
 
     // ---- operands ----
     // K fragment f of a tile (half m = f / QKS first, then k-step ks = f % QKS): key 16 (kh + m) +
@@ -233,11 +250,25 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
         if constexpr (ACT) {
             static_for<NM>([&](auto mc) {
                 constexpr int m = decltype(mc)::value;
-                const OPUS_LDS_ADDR int* mk = s_mask + 32 * t + 16 * (kh + m) + 8 * g;
-                const i32x4_t m0 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk);
-                const i32x4_t m1 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk + 4);
-                s[m] = __builtin_bit_cast(fp32x8_t,
-                                          __builtin_shufflevector(m0, m1, 0, 1, 2, 3, 4, 5, 6, 7));
+                const int k0 = 32 * t + 16 * (kh + m) + 8 * g;
+                if constexpr (UNION) {
+                    // key k0 + j is masked for the lane's row unless bit tok of its byte is set
+                    const unsigned u[2] = {
+                        *reinterpret_cast<const OPUS_LDS_ADDR unsigned*>(s_um + k0),
+                        *reinterpret_cast<const OPUS_LDS_ADDR unsigned*>(s_um + k0 + 4)};
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        s[m][j] = __builtin_bit_cast(
+                            float, __builtin_amdgcn_ubfe(u[j / 4], 8 * (j % 4) + tok, 1)
+                                       ? 0u
+                                       : 0xff800000u);
+                } else {
+                    const OPUS_LDS_ADDR int* mk = s_mask + k0;
+                    const i32x4_t m0 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk);
+                    const i32x4_t m1 = *reinterpret_cast<const OPUS_LDS_ADDR i32x4_t*>(mk + 4);
+                    s[m] = __builtin_bit_cast(
+                        fp32x8_t, __builtin_shufflevector(m0, m1, 0, 1, 2, 3, 4, 5, 6, 7));
+                }
                 dp[m] = neg_delta;
             });
             load_group(number<0>{});
@@ -301,7 +332,10 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     // assignments of op and acc, so each kind of wave runs its own loop) ----
     // NB - 2 tiles' gathers in flight: all but the last NB - 3 issued have landed
     const int n = num_tiles_run;   // even: whole 64-key blocks
-    auto row_at = [&](int t, int k) { return t < n ? s_row[32 * t + k] : 0u; };
+    auto row_at = [&](int t, int k) {
+        if constexpr (UNION) return t < n ? row_off(s_mask[32 * t + k]) : 0u;
+        else return t < n ? s_row[32 * t + k] : 0u;
+    };
     auto tiles = [&](auto act) {
         const opus::bool_constant<false> no;
         const opus::bool_constant<true> yes;
@@ -361,17 +395,18 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
 }
 
 // NGR: the real head groups of a CTA of a token's last 64 heads; with TWO_CTAS the first 64 heads
-// are all real.
-template<class T, bool TWO_CTAS, int NGR>
-__global__ __launch_bounds__(128, 1) void dq_kernel(sparse_mla_bwd_dq_kargs kargs) {
-    using LY = dq_layout<T>;
+// are all real.  UNION: a CTA is a union item (uargs).
+template<class T, bool TWO_CTAS, int NGR, bool UNION>
+__global__ __launch_bounds__(128, 1) void dq_kernel(sparse_mla_bwd_dq_kargs kargs,
+                                                    dq_union_args uargs) {
+    using LY = dq_layout<T, UNION>;
     __shared__ __attribute__((aligned(16))) char kv_smem[LY::KV_BUFS * LY::TILE];
     __shared__ __attribute__((aligned(16))) char aux_smem[LY::AUX];
     int token, head0;
     if (!dq_cta<TWO_CTAS>(kargs.num_tokens, token, head0)) return;
     if (TWO_CTAS && NGR < 4 && head0 == 0)
-        dq_impl<T, TWO_CTAS, 4>(kargs, token, head0, kv_smem, aux_smem);
-    else dq_impl<T, TWO_CTAS, NGR>(kargs, token, head0, kv_smem, aux_smem);
+        dq_impl<T, TWO_CTAS, 4, UNION>(kargs, uargs, token, head0, kv_smem, aux_smem);
+    else dq_impl<T, TWO_CTAS, NGR, UNION>(kargs, uargs, token, head0, kv_smem, aux_smem);
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250

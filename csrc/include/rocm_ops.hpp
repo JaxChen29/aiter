@@ -1741,6 +1741,48 @@ namespace py = pybind11;
           py::arg("lse_token_stride"),              \
           py::arg("lse_head_stride"),               \
           py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_union",                   \
+          &sparse_mla_bwd_union,                    \
+          py::arg("indices"),                       \
+          py::arg("num_items"),                     \
+          py::arg("g"),                             \
+          py::arg("topk"),                          \
+          py::arg("num_kv"),                        \
+          py::arg("lp"),                            \
+          py::arg("uidx"),                          \
+          py::arg("umask"),                         \
+          py::arg("ulen"),                          \
+          py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_dq_union",                \
+          &sparse_mla_bwd_dq_union,                 \
+          py::arg("q"),                             \
+          py::arg("kv"),                            \
+          py::arg("dout"),                          \
+          py::arg("o"),                             \
+          py::arg("lse"),                           \
+          py::arg("indices"),                       \
+          py::arg("dq"),                            \
+          py::arg("p"),                             \
+          py::arg("ds"),                            \
+          py::arg("delta"),                         \
+          py::arg("num_tokens"),                    \
+          py::arg("num_heads"),                     \
+          py::arg("topk"),                          \
+          py::arg("num_kv"),                        \
+          py::arg("qk_dim"),                        \
+          py::arg("softmax_scale"),                 \
+          py::arg("q_token_stride"),                \
+          py::arg("q_head_stride"),                 \
+          py::arg("do_token_stride"),               \
+          py::arg("do_head_stride"),                \
+          py::arg("o_token_stride"),                \
+          py::arg("o_head_stride"),                 \
+          py::arg("lse_token_stride"),              \
+          py::arg("lse_head_stride"),               \
+          py::arg("umask"),                         \
+          py::arg("ulen"),                          \
+          py::arg("tok_heads"),                     \
+          py::arg("stream"));                       \
     m.def("sparse_mla_bwd_csr_ws_bytes",            \
           &sparse_mla_bwd_csr_ws_bytes,             \
           py::arg("num_kv"));                       \
@@ -1788,6 +1830,26 @@ namespace py = pybind11;
           py::arg("q_head_stride"),                 \
           py::arg("do_token_stride"),               \
           py::arg("do_head_stride"),                \
+          py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_dkv_partial_seg",         \
+          &sparse_mla_bwd_dkv_partial_seg,          \
+          py::arg("q"),                             \
+          py::arg("dout"),                          \
+          py::arg("p"),                             \
+          py::arg("ds"),                            \
+          py::arg("dest"),                          \
+          py::arg("partial"),                       \
+          py::arg("trash"),                         \
+          py::arg("num_tokens"),                    \
+          py::arg("num_heads"),                     \
+          py::arg("topk"),                          \
+          py::arg("qk_dim"),                        \
+          py::arg("partial_f32"),                   \
+          py::arg("q_token_stride"),                \
+          py::arg("q_head_stride"),                 \
+          py::arg("do_token_stride"),               \
+          py::arg("do_head_stride"),                \
+          py::arg("seg"),                           \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_reduce_ws_rows",      \
           &sparse_mla_bwd_dkv_reduce_ws_rows,       \

@@ -159,6 +159,15 @@ __device__ __forceinline__ int tail_scan_get(const OPUS_LDS_ADDR int* last_block
     return __builtin_amdgcn_readfirstlane(max(m + 1, 1));
 }
 
+// Union items (sparse_mla_bwd_gfx1250_union.cuh): dq of an item of tokens takes the item as one
+// token of g H heads (row i H + h: head h of the item's token i) whose top-k is the union list;
+// umask holds the item's tokens that hold each entry (bit i), ulen the list length.
+struct dq_union_args {
+    const unsigned char* ptr_umask;   // [items, topk]
+    const int* ptr_ulen;              // [items]
+    int tok_heads;                    // H; 0: not union items
+};
+
 // P / dS records of gfx1250 (written by dq, read by dkv_partial): per token and 64-key block, a
 // record holds 8 keys (octet o = key % 64 / 8) of one head as bf16 (16 B), the C column of one dq
 // lane.  Element offset of record (o, h) of block b of token t (the 16 heads 16 i .. 16 i + 15 of

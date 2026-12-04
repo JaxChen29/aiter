@@ -67,6 +67,7 @@ TOPK_ALIGN = 64  # the kernels walk the top-k slots in blocks of 64; the op pads
 TOPK_MAX = 2048
 H_MAX = 128
 CSR_KV_MAX = 81600  # the transposition CSR keeps a uint16 cursor per KV row in LDS
+UNION_KV_MAX = 81600  # the union pre-pass keeps a byte per KV row in LDS
 # ... and counts rows in parts of <= 255 tokens (8-bit counts): at most 255 * 256 tokens per chunk
 CSR_TOKENS_MAX = 255 * 256
 # num_chunks=None: the fewest chunks of at most this many (token, slot) entries (tokens x top-k padded to
@@ -125,6 +126,52 @@ def _make_ops(module):
         stream: int,
     ) -> int: ...
 
+    @op("sparse_mla_bwd_union")
+    def union(
+        indices: int,
+        num_items: int,
+        g: int,
+        topk: int,
+        num_kv: int,
+        lp: int,
+        uidx: int,
+        umask: int,
+        ulen: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_dq_union")
+    def dq_union(
+        q: int,
+        kv: int,
+        dout: int,
+        o: int,
+        lse: int,
+        indices: int,
+        dq: int,
+        p: int,
+        ds: int,
+        delta: int,
+        num_tokens: int,
+        num_heads: int,
+        topk: int,
+        num_kv: int,
+        qk_dim: int,
+        softmax_scale: float,
+        q_token_stride: int,
+        q_head_stride: int,
+        do_token_stride: int,
+        do_head_stride: int,
+        o_token_stride: int,
+        o_head_stride: int,
+        lse_token_stride: int,
+        lse_head_stride: int,
+        umask: int,
+        ulen: int,
+        tok_heads: int,
+        stream: int,
+    ) -> int: ...
+
     @op("sparse_mla_bwd_csr_ws_bytes")
     def csr_ws_bytes(num_kv: int) -> int: ...
 
@@ -178,6 +225,28 @@ def _make_ops(module):
         stream: int,
     ) -> int: ...
 
+    @op("sparse_mla_bwd_dkv_partial_seg")
+    def dkv_partial_seg(
+        q: int,
+        dout: int,
+        p: int,
+        ds: int,
+        dest: int,
+        partial: int,
+        trash: int,
+        num_tokens: int,
+        num_heads: int,
+        topk: int,
+        qk_dim: int,
+        partial_f32: int,
+        q_token_stride: int,
+        q_head_stride: int,
+        do_token_stride: int,
+        do_head_stride: int,
+        seg: int,
+        stream: int,
+    ) -> int: ...
+
     @op("sparse_mla_bwd_dkv_reduce_ws_rows")
     def dkv_reduce_ws_rows(n_entries: int, num_kv: int, qk_dim: int) -> int: ...
 
@@ -219,6 +288,9 @@ def _make_ops(module):
         "co_loaded": co_loaded,
         "record_heads": record_heads,
         "dq": dq,
+        "union": union,
+        "dq_union": dq_union,
+        "dkv_partial_seg": dkv_partial_seg,
         "csr_ws_bytes": csr_ws_bytes,
         "csr_temp_bytes": csr_temp_bytes,
         "csr_transpose": csr_transpose,
@@ -448,12 +520,13 @@ def _layouts(q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk):
     return q, kv2, o, do, lse, idx, dkv_out2
 
 
-def _chunk_bounds(T, topk, num_chunks):
+def _chunk_bounds(T, topk, num_chunks, seg=1):
     """Token boundaries of the passes: ``num_chunks`` chunks (at most T) whose sizes differ by at
     most one; with None the fewest chunks of at most CHUNK_ENTRIES_DEFAULT (token, slot) entries
-    and CSR_TOKENS_MAX tokens. topk: the padded top-k (a multiple of TOPK_ALIGN)."""
+    and CSR_TOKENS_MAX CSR tokens (seg per token). topk: the padded top-k (a multiple of
+    TOPK_ALIGN)."""
     if num_chunks is None:
-        n = -(-T // min(CHUNK_ENTRIES_DEFAULT // topk, CSR_TOKENS_MAX))
+        n = -(-T // min(CHUNK_ENTRIES_DEFAULT // topk, CSR_TOKENS_MAX // seg))
     else:
         n = min(num_chunks, T)
     return [T * i // n for i in range(n + 1)]
@@ -510,17 +583,83 @@ def _alloc(
     return buf
 
 
+def _union_plan(H, topk, num_kv):
+    """Union items (gfx1250): g = 64 // H consecutive tokens (H <= 32) run as one item of g H rows
+    over the union of their top-k lists, so that an entry shared by neighbouring tokens gets one
+    partial row; the CSR and dkv_partial take an item's list as seg tokens of seg_len <= TOPK_MAX
+    entries. Returns (g, seg, seg_len), or None to run tokens."""
+    g = 64 // H
+    if base_gfx_arch(get_gfx()) != "gfx1250" or g < 2 or num_kv > UNION_KV_MAX:
+        return None
+    seg_len = min(g * topk, TOPK_MAX)  # a list holds at most g * topk entries (repeats included)
+    return g, -(-g * topk // seg_len), seg_len
+
+
+def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
+    """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
+    that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union).
+    Returns them and (umask, ulen, H, seg) for _run."""
+    T, H, _ = q.shape
+    n = -(-T // g)
+    pad = n * g - T
+
+    def items(t, fill):
+        t = F.pad(t, (0, 0) * (t.ndim - 1) + (0, pad), value=fill) if pad else t
+        return t.contiguous().view(n, g * H, *t.shape[2:])
+
+    lp = seg * seg_len
+    uidx = torch.empty((n, lp), dtype=torch.int32, device=q.device)
+    umask = torch.empty((n, lp), dtype=torch.uint8, device=q.device)
+    ulen = torch.empty(n, dtype=torch.int32, device=q.device)
+    idx = F.pad(idx, (0, 0, 0, pad), value=-1) if pad else idx
+    args = (idx.data_ptr(), n, g, idx.shape[1], num_kv, lp)
+    args += (
+        uidx.data_ptr(),
+        umask.data_ptr(),
+        ulen.data_ptr(),
+        _raw_stream(q.get_device()),
+    )
+    e = (
+        [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        if timers is not None
+        else None
+    )
+    if e:
+        e[0].record()
+    _check(ops.union(*args), "union")
+    if e:
+        e[1].record()
+        timers.setdefault("union", []).append(tuple(e))
+    lse = items(lse, float("inf"))
+    return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
+
+
 def _run(
-    ops, q, kv2, o, do, lse, idx, scale, buf, bounds, dkv_out, dkv_bf16, timers=None
+    ops,
+    q,
+    kv2,
+    o,
+    do,
+    lse,
+    idx,
+    scale,
+    buf,
+    bounds,
+    dkv_out,
+    dkv_bf16,
+    timers=None,
+    items=None,
 ):
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
     dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
-    from _layouts.
+    from _layouts, or with items = (umask, ulen, H, seg) from _union_items: the tokens are union
+    items, and the CSR and dkv_partial take an item's list as seg tokens.
 
     timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
     """
     T, H, d_qk = q.shape
     num_kv, topk = kv2.shape[0], idx.shape[1]
+    seg = items[3] if items else 1
     device = q.get_device()
     stream = _raw_stream(device)
     fp32_partial = int(buf["partial"].dtype == torch.float32)
@@ -544,9 +683,7 @@ def _run(
     for c0, c1 in itertools.pairwise(bounds):
         n = c1 - c0
         qc, oc, doc, lc, ic = q[c0:c1], o[c0:c1], do[c0:c1], lse[c0:c1], idx[c0:c1]
-        launch(
-            "dq",
-            ops.dq,
+        dq_args = (
             qc.data_ptr(),
             kv2.data_ptr(),
             doc.data_ptr(),
@@ -571,15 +708,27 @@ def _run(
             o_sh,
             lse_st,
             lse_sh,
-            stream,
         )
+        if items:
+            umask, ulen, tok_heads, _ = items
+            launch(
+                "dq",
+                ops.dq_union,
+                *dq_args,
+                umask[c0:c1].data_ptr(),
+                ulen[c0:c1].data_ptr(),
+                tok_heads,
+                stream,
+            )
+        else:
+            launch("dq", ops.dq, *dq_args, stream)
         if "csr_ws" in buf:
             launch(
                 "csr",
                 ops.csr_transpose,
                 ic.data_ptr(),
-                n,
-                topk,
+                n * seg,
+                topk // seg,
                 num_kv,
                 buf["csr_dest"].data_ptr(),
                 buf["csr_row_ptr"].data_ptr(),
@@ -601,9 +750,7 @@ def _run(
                 buf["csr_dest"].data_ptr(),
                 stream,
             )
-        launch(
-            "dkv_partial",
-            ops.dkv_partial,
+        partial_args = (
             qc.data_ptr(),
             doc.data_ptr(),
             buf["p"].data_ptr(),
@@ -611,17 +758,20 @@ def _run(
             buf["csr_dest"].data_ptr(),
             buf["partial"].data_ptr(),
             buf["trash"].data_ptr(),
-            n,
+            n * seg,
             H,
-            topk,
+            topk // seg,
             d_qk,
             fp32_partial,
             q_st,
             q_sh,
             do_st,
             do_sh,
-            stream,
         )
+        if items:
+            launch("dkv_partial", ops.dkv_partial_seg, *partial_args, seg, stream)
+        else:
+            launch("dkv_partial", ops.dkv_partial, *partial_args, stream)
         # dkv_reduce: with dkv_out every chunk adds to it; else the fp32 sum of the chunks lives
         # in dkv_acc (none with one chunk) and the last chunk writes bf16
         first, last = c0 == 0, c1 == T
@@ -697,12 +847,19 @@ def _sparse_mla_bwd_impl(
     q, kv2, o, do, lse, idx, dkv_out2 = _layouts(
         q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk
     )
-    topk = idx.shape[1]
-    bounds = _chunk_bounds(T, topk, num_chunks)
+    # the tokens the kernels run: the call's, or union items
+    run = (q, o, do, lse, idx)
+    plan = _union_plan(H, idx.shape[1], num_kv)
+    items = None
+    if plan:
+        *run, items = _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers)
+    Tr, Hr = run[0].shape[:2]
+    topk = run[4].shape[1]
+    bounds = _chunk_bounds(Tr, topk, num_chunks, items[3] if items else 1)
     buf = _alloc(
         ops,
-        T,
-        H,
+        Tr,
+        Hr,
         d_qk,
         topk,
         num_kv,
@@ -718,20 +875,22 @@ def _sparse_mla_bwd_impl(
         if dkv_out is not None
         else torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
     )
+    rq, ro, rdo, rlse, ridx = run
     _run(
         ops,
-        q,
+        rq,
         kv2,
-        o,
-        do,
-        lse,
-        idx,
+        ro,
+        rdo,
+        rlse,
+        ridx,
         float(softmax_scale),
         buf,
         bounds,
         dkv_out2,
         None if dkv_bf16 is None else dkv_bf16.view(num_kv, d_qk),
         timers,
+        items,
     )
     dkv = dkv_out if dkv_out is not None else dkv_bf16
     d_sink = None
@@ -751,7 +910,7 @@ def _sparse_mla_bwd_impl(
             ),
             "d_sink",
         )
-    return buf["dq"], dkv, d_sink
+    return buf["dq"].view(-1, H, d_qk)[:T], dkv, d_sink
 
 
 def sparse_mla_bwd(
