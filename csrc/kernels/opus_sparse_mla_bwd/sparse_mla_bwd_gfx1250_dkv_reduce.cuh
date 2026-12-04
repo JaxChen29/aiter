@@ -12,9 +12,11 @@
 namespace opus_sparse_mla_bwd::gfx1250 {
 
 constexpr int REDUCE_WAVE_ITEMS = 256;   // merge items (row ends + entries) per wave
-constexpr int REDUCE_STAGE_ROWS = 32;    // rows staged per CTA for the burst write
+constexpr int REDUCE_STAGE_ROWS = 8;     // rows staged per CTA for the burst write
 constexpr int REDUCE_SNAP = 128;
-constexpr int REDUCE_WAVES = 16, REDUCE_CTA_ITEMS = REDUCE_WAVES * REDUCE_WAVE_ITEMS;
+// 4 waves a CTA (37 KB of LDS, 8 CTAs a WGP): a chunk of union items has a few million entries,
+// and with 16-wave CTAs its CTAs all ran at once, so that the slowest one set the time
+constexpr int REDUCE_WAVES = 4, REDUCE_CTA_ITEMS = REDUCE_WAVES * REDUCE_WAVE_ITEMS;
 static_assert(REDUCE_SNAP < REDUCE_WAVE_ITEMS, "REDUCE_SNAP: the boundaries must stay ordered");
 
 // the lane's entries of a row: a = 2 L, 2 L + 1; b = 64 + 2 L, 65 + 2 L; t = 128 + 2 L, 129 + 2 L
