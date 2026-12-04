@@ -591,14 +591,17 @@ def _union_plan(H, topk, num_kv):
     g = 64 // H
     if base_gfx_arch(get_gfx()) != "gfx1250" or g < 2 or num_kv > UNION_KV_MAX:
         return None
-    seg_len = min(g * topk, TOPK_MAX)  # a list holds at most g * topk entries (repeats included)
+    # a list holds at most g * topk entries (repeats included)
+    seg_len = min(g * topk, TOPK_MAX)
     return g, -(-g * topk // seg_len), seg_len
 
 
 def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
     that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union).
-    Returns them and (umask, ulen, H, seg) for _run."""
+    Returns them and (umask, ulen, H, seg) for _run, or None (one host sync) when the lists are
+    less than a third shorter than the tokens' top-k lists: the g H rows of an item then cost dq
+    more than the dropped partial rows save."""
     T, H, _ = q.shape
     n = -(-T // g)
     pad = n * g - T
@@ -630,6 +633,8 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     if e:
         e[1].record()
         timers.setdefault("union", []).append(tuple(e))
+    if 3 * int(ulen.sum()) > 2 * T * idx.shape[1]:
+        return None
     lse = items(lse, float("inf"))
     return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
 
@@ -848,11 +853,11 @@ def _sparse_mla_bwd_impl(
         q, kv, o, do, lse, topk_indices, dkv_out, num_kv, d_qk
     )
     # the tokens the kernels run: the call's, or union items
-    run = (q, o, do, lse, idx)
+    run = (q, o, do, lse, idx, None)
     plan = _union_plan(H, idx.shape[1], num_kv)
-    items = None
     if plan:
-        *run, items = _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers)
+        run = _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers) or run
+    *run, items = run
     Tr, Hr = run[0].shape[:2]
     topk = run[4].shape[1]
     bounds = _chunk_bounds(Tr, topk, num_chunks, items[3] if items else 1)
