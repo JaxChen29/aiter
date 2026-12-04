@@ -30,10 +30,15 @@
 // of every wave is in the exchange, nobody reads buffer (it - 1) % KV_BUFS any more.  gfx950 runs 3
 // buffers; the 320 KB LDS of gfx1250 takes 5, so a gather has 3 iterations to land (a tile's gather
 // is 18 async copies a wave, and ASYNCcnt counts 63).  The tail-block skip of gfx950 bounds the
-// tiles.  With one wave per SIMD nothing hides LDS latency, and the stock scheduler issues each
-// operand read right before its WMMA: the dQ operands of tile it are read at the top of the
-// iteration, ahead of the S / dP of tile it + 1, and the S / dP K fragments K_AHEAD fragments ahead
-// through a register ring, the steps fenced by sched_barrier.
+// tiles; the gathers past the last tile copy row 0 into buffers nobody reads, so that every
+// iteration issues one and the gather wait is a constant.
+// Issue order of an iteration, fixed by sched_barrier: one burst of reads (the masks, the first
+// group of K fragments, the gather), the dQ WMMAs of tile it - 1, then the S / dP chains of tile
+// it + 1 (16-key half 0 before half 1) in groups of KG K fragments, each group opened by a burst
+// with the next group's K fragments and a share of the dQ operands of tile it; the softmax of half
+// 0 runs between the WMMAs of half 1.  An LDS read or async copy issued right after a WMMA waits
+// about 30 clk (ATT), reads after reads 2-4 clk: so the reads go in bursts, and a group's reads go
+// to the K ring half that the previous group's WMMAs just read.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 
@@ -46,7 +51,7 @@ struct dq_layout {
     static constexpr int KV_BUFS = 5;
     static constexpr int XCH = 4096;   // a dS exchange buffer: 4 head groups x 1 KB
     static constexpr int AUX = T::TOPK_MAX * 8 + 2 * XCH + 16;   // masks, rows, exchange, tail
-    static constexpr int K_AHEAD = 16;   // K fragments read ahead of their WMMAs
+    static constexpr int KG = 6;   // K fragments per group of the S / dP chains (QK_STEPS / 3)
 };
 
 template<class T, bool TWO_CTAS, int NGR>
@@ -162,22 +167,70 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
     lds_barrier();   // masks, rows and tail slots in LDS
     const int num_tiles_run = 2 * tail_scan_get(s_last);
 
-    // ---- S / dP and softmax of tile t (KV buffer buf): exchange and records; `between` runs
-    // after the first K fragment reads are issued ----
-    // K fragment f = NM ks + m: key 16 (kh + m) + lane % 16, dims 32 ks + 16 g .. + 15
+    // ---- operands ----
+    // K fragment f of a tile (half m = f / QKS first, then k-step ks = f % QKS): key 16 (kh + m) +
+    // lane % 16, dims 32 ks + 16 g .. + 15
+    constexpr int NF = NM * QKS, KG = LY::KG, NKG = (NF + KG - 1) / KG;
+    constexpr int NQ = NI * NGR, NPC = NGR + NI, NCP = 2 * NL;
     const OPUS_LDS_ADDR char* k_lane = s_kv + (16 * kh + lm) * P + 32 * g;
-    auto sd_softmax = [&](int buf, int t, auto&& between) {
-        constexpr int NF = NM * QKS, KA = LY::K_AHEAD;
-        const bool active = NGR == 4 || grp < NGR;
+    auto load_k = [&](int buf, auto fc) {
+        constexpr int f = decltype(fc)::value;
+        const OPUS_LDS_ADDR char* kp = k_lane + buf + (f / QKS) * 16 * P + 64 * (f % QKS);
+        return join(lds_load16(kp), lds_load16(kp + 16));
+    };
+    // dQ operands of tile t (KV buffer buf), piece c: c < NGR the A operand of head group c (the
+    // exchange), else the B operand of column tile i = c - NGR.  B lanes: key 8 g + lane % 8
+    // (+ 16), column block X (lane % 16 < 8) or its partner; latent tile i < 8 of wave w is blocks
+    // X = 16 (i / 2) + 4 (i % 2) + w and X + 8, rope tile 8 is X = 64 + 2 w and X + 1
+    const int tr_row = (8 * g + lane % 8) * P, tr_hi = (lane / 8) % 2;
+    const OPUS_LDS_ADDR char* tr_lat = s_kv + tr_row + 128 * tr_hi + 16 * wave;
+    const OPUS_LDS_ADDR char* tr_rope = s_kv + tr_row + 16 * tr_hi + 1024 + 32 * wave;
+    struct dq_ops {
+        bf16x16_t a[NGR], b[NI];
+    };
+    auto dq_piece = [&](int buf, int t, dq_ops& op, auto cc) {
+        constexpr int c = decltype(cc)::value;
+        if constexpr (c < NGR) {
+            const OPUS_LDS_ADDR char* xp = s_xch + (t & 1) * XCH + lane * 16 + c * 1024;
+            op.a[c] = join(lds_load16(xp), lds_load16(xp + 512));
+        } else {
+            constexpr int i = c - NGR;
+            const OPUS_LDS_ADDR char* bp =
+                (i < 8 ? tr_lat + 256 * (i / 2) + 64 * (i % 2) : tr_rope) + buf;
+            op.b[i] = join(lds_tr_load(bp), lds_tr_load(bp + 16 * P));
+        }
+    };
+    auto dq_wmma = [&](const dq_ops& op, auto cc) {
+        constexpr int i = decltype(cc)::value / NGR, G = decltype(cc)::value % NGR;
+        acc[G][i] = wmma(op.a[G], op.b[i], acc[G][i]);
+    };
+    // async copy c of a tile's gather into KV buffer buf: line c % NL of key gkey (c < NL, row
+    // offset ro0) or gkey + 4 (ro1)
+    auto gather_copy = [&](int buf, unsigned ro0, unsigned ro1, auto cc) {
+        constexpr int c = decltype(cc)::value;
+        async_copy16<128 * (c % NL)>(kv_lane + (c < NL ? ro0 : ro1),
+                                     g_lds + buf + (c < NL ? 0 : 4 * P));
+    };
+
+    // ---- one tile's S / dP and softmax (tile t, KV buffer buf; exchange and records), the dQ
+    // WMMAs of op before them (MMA), the dQ operands of tile tq read into op between them (LOADQ),
+    // the gather into buffer bg between the dQ WMMAs (GATHER); ACT: the wave has S / dP ----
+    auto tile_step = [&](auto act, auto mma, auto loadq, auto gat, int buf, int t, int bq, int tq,
+                         dq_ops& op, int bg, unsigned ro0, unsigned ro1) {
+        constexpr bool ACT = decltype(act)::value, MMA = decltype(mma)::value;
+        constexpr bool LOADQ = decltype(loadq)::value, GATHER = decltype(gat)::value;
         bf16x8_t p8[NM] = {}, d8[NM] = {};
-        fp32x8_t s[NM], dp[NM];
-        bf16x16_t kf[KA + 1];
-        auto load_k = [&](auto fc) {
-            constexpr int f = decltype(fc)::value;
-            const OPUS_LDS_ADDR char* kp = k_lane + buf + (f % NM) * 16 * P + 64 * (f / NM);
-            return join(lds_load16(kp), lds_load16(kp + 16));
+        fp32x8_t s[NM], dp[NM], pv0, dv0;
+        bf16x16_t kf[2 * KG];   // K ring: group k in half k % 2
+        auto load_group = [&](auto kc) {
+            constexpr int k = decltype(kc)::value;
+            static_for<KG>([&](auto ic) {
+                constexpr int f = k * KG + decltype(ic)::value;
+                if constexpr (f < NF) kf[f % (2 * KG)] = load_k(buf, number<f>{});
+            });
         };
-        if (active) {
+        // the burst before the dQ WMMAs: masks, K group 0, gather
+        if constexpr (ACT) {
             static_for<NM>([&](auto mc) {
                 constexpr int m = decltype(mc)::value;
                 const OPUS_LDS_ADDR int* mk = s_mask + 32 * t + 16 * (kh + m) + 8 * g;
@@ -187,31 +240,51 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
                                           __builtin_shufflevector(m0, m1, 0, 1, 2, 3, 4, 5, 6, 7));
                 dp[m] = neg_delta;
             });
-            static_for<KA>([&](auto fc) { kf[decltype(fc)::value] = load_k(fc); });
+            load_group(number<0>{});
         }
+        if constexpr (GATHER) static_for<NCP>([&](auto cc) { gather_copy(bg, ro0, ro1, cc); });
         __builtin_amdgcn_sched_barrier(0);
-        between();
+        if constexpr (MMA) static_for<NQ>([&](auto c) { dq_wmma(op, c); });
         __builtin_amdgcn_sched_barrier(0);
-        if (active) {
-            static_for<NF>([&](auto fc) {
-                constexpr int f = decltype(fc)::value, ks = f / NM, m = f % NM;
-                if constexpr (f + KA < NF) kf[(f + KA) % (KA + 1)] = load_k(number<f + KA>{});
+        // the chains, fragment f; group k opens with a burst: K group k + 1 and the dQ operand
+        // pieces c with c NKG / NPC = k; with NM = 2 the softmax of half 0 (element e before
+        // fragment QKS + 1 + 2 e, packed before NF - 1)
+        static_for<NF>([&](auto fc) {
+            constexpr int f = decltype(fc)::value, m = f / QKS, ks = f % QKS, k = f / KG;
+            constexpr int e = (f - QKS - 1) / 2;
+            if constexpr (f % KG == 0) {
+                if constexpr (ACT && k + 1 < NKG) load_group(number<k + 1>{});
+                if constexpr (LOADQ)
+                    static_for<NPC>([&](auto cc) {
+                        if constexpr (decltype(cc)::value * NKG / NPC == k)
+                            dq_piece(bq, tq, op, cc);
+                    });
                 __builtin_amdgcn_sched_barrier(0);
-                s[m] = wmma(kf[f % (KA + 1)], q_frag[ks], s[m]);
-                if constexpr (ks < 16) dp[m] = wmma(kf[f % (KA + 1)], do_frag[ks], dp[m]);
-                __builtin_amdgcn_sched_barrier(0);
-            });
-            static_for<NM>([&](auto mc) {
-                constexpr int m = decltype(mc)::value;
-                fp32x8_t pv, dv;
+            }
+            if constexpr (ACT && NM == 2 && f > QKS && (f - QKS - 1) % 2 == 0 && e < 8) {
+                pv0[e] = __builtin_amdgcn_exp2f(__builtin_fmaf(s[0][e], scale_log2, neg_lse));
+                dv0[e] = pv0[e] * dp[0][e] * scale;
+            }
+            if constexpr (ACT && NM == 2 && f == NF - 1) {
+                p8[0] = to_bf16x8(pv0);
+                d8[0] = to_bf16x8(dv0);
+            }
+            if constexpr (ACT) {
+                s[m] = wmma(kf[f % (2 * KG)], q_frag[ks], s[m]);
+                if constexpr (ks < 16) dp[m] = wmma(kf[f % (2 * KG)], do_frag[ks], dp[m]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        });
+        if constexpr (ACT) {
+            constexpr int m = NM - 1;
+            fp32x8_t pv, dv;
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    pv[j] = __builtin_amdgcn_exp2f(__builtin_fmaf(s[m][j], scale_log2, neg_lse));
-                    dv[j] = pv[j] * dp[m][j] * scale;
-                }
-                p8[m] = to_bf16x8(pv);
-                d8[m] = to_bf16x8(dv);
-            });
+            for (int j = 0; j < 8; ++j) {
+                pv[j] = __builtin_amdgcn_exp2f(__builtin_fmaf(s[m][j], scale_log2, neg_lse));
+                dv[j] = pv[j] * dp[m][j] * scale;
+            }
+            p8[m] = to_bf16x8(pv);
+            d8[m] = to_bf16x8(dv);
         }
         OPUS_LDS_ADDR char* xw = s_xch + (t & 1) * XCH + grp * 1024 + kh * 512 + lane * 16;
         // records of keys 32 t + 16 h + 8 g .. (h = kh + m): octet (t % 2) * 4 + 2 h + g of block
@@ -224,81 +297,50 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs, in
             g_ds.template store<8>(d8[m], rec_lane, os);
         });
     };
-
-    // ---- dQ of tile t (KV buffer buf) ----
-    // B lanes: key 8 g + lane % 8 (+ 16), column block X (lane % 16 < 8) or its partner; latent
-    // tile i < 8 of wave w is blocks X = 16 (i / 2) + 4 (i % 2) + w and X + 8, rope tile 8 is X =
-    // 64 + 2 w and X + 1
-    const int tr_row = (8 * g + lane % 8) * P, tr_hi = (lane / 8) % 2;
-    const OPUS_LDS_ADDR char* tr_lat = s_kv + tr_row + 128 * tr_hi + 16 * wave;
-    const OPUS_LDS_ADDR char* tr_rope = s_kv + tr_row + 16 * tr_hi + 1024 + 32 * wave;
-    struct dq_ops {
-        bf16x16_t a[NGR], b[NI];
-    };
-    auto dq_load = [&](int buf, int t, dq_ops& op) {
-        __builtin_amdgcn_sched_barrier(0);
-        const OPUS_LDS_ADDR char* xr = s_xch + (t & 1) * XCH + lane * 16;
-        static_for<NGR>([&](auto gc) {
-            const OPUS_LDS_ADDR char* xp = xr + decltype(gc)::value * 1024;
-            op.a[decltype(gc)::value] = join(lds_load16(xp), lds_load16(xp + 512));
-        });
-        static_for<NI>([&](auto ic) {
-            constexpr int i = decltype(ic)::value;
-            const OPUS_LDS_ADDR char* bp =
-                (i < 8 ? tr_lat + 256 * (i / 2) + 64 * (i % 2) : tr_rope) + buf;
-            op.b[i] = join(lds_tr_load(bp), lds_tr_load(bp + 16 * P));
-        });
-        __builtin_amdgcn_sched_barrier(0);
-    };
-    auto dq_mma = [&](const dq_ops& op) {
-        static_for<NI * NGR>([&](auto c) {
-            constexpr int i = decltype(c)::value / NGR, G = decltype(c)::value % NGR;
-            acc[G][i] = wmma(op.a[G], op.b[i], acc[G][i]);
-        });
-    };
-
-    // ---- the tiles ----
-    // at most NB - 2 tiles' gathers in flight; wait_gathers(k): all but the last k issued landed
+    // ---- the tiles (ACT: the wave has S / dP; a branch per tile would join two register
+    // assignments of op and acc, so each kind of wave runs its own loop) ----
+    // NB - 2 tiles' gathers in flight: all but the last NB - 3 issued have landed
     const int n = num_tiles_run;   // even: whole 64-key blocks
-    auto wait_gathers = [&](int k) { wait_async_groups<2 * NL, NB - 3>(k); };
-    auto gather_tile = [&](int t) {
-        gather((t % NB) * TILE, s_row[32 * t + gkey], s_row[32 * t + gkey + 4]);
-    };
-    for (int t = 2; t < NB - 2 && t < n; ++t) gather_tile(t);
-    wait_gathers(min(NB - 3, n - 1));   // tile 0 landed
-    lds_barrier();
-    if (NB - 2 < n) gather_tile(NB - 2);
-    sd_softmax(0, 0, [] {});
-    // KV buffer byte offsets of tiles it and it + 1; gather offsets of the next gather's rows, read
-    // an iteration ahead
-    int buf_dq = 0, buf_sd = TILE;
-    unsigned g_row0 = s_row[32 * (NB - 1) + gkey], g_row1 = s_row[32 * (NB - 1) + gkey + 4];
-    // Iteration it runs the dQ of tile it - 1 from op (read in iteration it - 1), then reads the
-    // operands of tile it into op: right after the barrier those WMMAs cover the latency of the
-    // first K reads, and the operand reads have the S / dP to land.
-    dq_ops op;
-    auto iteration = [&](int it, auto mma) {
-        wait_gathers(n - 2 - it);   // tile it + 1 landed
-        wait_lds();
+    auto row_at = [&](int t, int k) { return t < n ? s_row[32 * t + k] : 0u; };
+    auto tiles = [&](auto act) {
+        const opus::bool_constant<false> no;
+        const opus::bool_constant<true> yes;
+        for (int t = 2; t < NB - 2; ++t)
+            gather((t % NB) * TILE, row_at(t, gkey), row_at(t, gkey + 4));
+        wait_async<NCP * (NB - 3)>();   // tile 0 landed
         lds_barrier();
-        const int tg = it + NB - 1;
-        if (tg < n) gather((tg % NB) * TILE, g_row0, g_row1);
-        sd_softmax(buf_sd, it + 1, [&] {
-            if constexpr (decltype(mma)::value) dq_mma(op);
-            dq_load(buf_dq, it, op);
-        });
-        g_row0 = s_row[32 * (tg + 1) + gkey];
-        g_row1 = s_row[32 * (tg + 1) + gkey + 4];
-        buf_dq = buf_sd;
-        buf_sd = buf_sd == (NB - 1) * TILE ? 0 : buf_sd + TILE;
+        gather((NB - 2) * TILE, row_at(NB - 2, gkey), row_at(NB - 2, gkey + 4));
+        dq_ops op;
+        tile_step(act, no, no, no, 0, 0, 0, 0, op, 0, 0u, 0u);
+        // KV buffer byte offsets of tiles it and it + 1; row offsets of the next gather, read an
+        // iteration ahead
+        int buf_dq = 0, buf_sd = TILE;
+        unsigned g_row0 = row_at(NB - 1, gkey), g_row1 = row_at(NB - 1, gkey + 4);
+        // iteration it: the dQ WMMAs of tile it - 1 from op (read in iteration it - 1), S / dP of
+        // tile it + 1, the operands of tile it into op
+        auto iteration = [&](int it, auto mma) {
+            wait_async<NCP * (NB - 3)>();   // tile it + 1 landed
+            wait_lds();
+            lds_barrier();
+            const int tg = it + NB - 1;
+            tile_step(act, mma, yes, yes, buf_sd, it + 1, buf_dq, it, op, (tg % NB) * TILE,
+                      g_row0, g_row1);
+            g_row0 = row_at(tg + 1, gkey);
+            g_row1 = row_at(tg + 1, gkey + 4);
+            buf_dq = buf_sd;
+            buf_sd = buf_sd == (NB - 1) * TILE ? 0 : buf_sd + TILE;
+        };
+        iteration(0, no);
+        for (int it = 1; it + 1 < n; ++it) iteration(it, yes);
+        wait_async<0>();   // the gathers past the last tile
+        wait_lds();
+        lds_barrier();   // dS of the last tile in the exchange
+        static_for<NQ>([&](auto c) { dq_wmma(op, c); });
+        static_for<NPC>([&](auto c) { dq_piece(buf_dq, n - 1, op, c); });
+        static_for<NQ>([&](auto c) { dq_wmma(op, c); });
     };
-    iteration(0, opus::bool_constant<false>{});
-    for (int it = 1; it + 1 < n; ++it) iteration(it, opus::bool_constant<true>{});
-    wait_lds();
-    lds_barrier();   // dS of the last tile in the exchange
-    dq_mma(op);
-    dq_load(buf_dq, n - 1, op);
-    dq_mma(op);
+    if (NGR == 4 || grp < NGR) tiles(opus::bool_constant<true>{});
+    else tiles(opus::bool_constant<false>{});
 
     // dQ: head group G, rows 8 g + j of the C tile; column l % 16 of tile i
     auto g_dq = opus::make_gmem(kargs.ptr_dq + (long)token * num_heads * D,
