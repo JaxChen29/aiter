@@ -197,9 +197,16 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     // 16 B pieces l + 32 k of a row.  dest: lane l holds the block's slots l and 32 + l.  Async
     // stores: a masked slot (dest < 0) stores its row to trash row `row` of set token % 64 (one set
     // for all tokens made the L2 lines of the 32 rows a hot spot), so that every half issues SH
-    // async ops a wave; VGPR stores: masked slots store nothing.
+    // async ops a wave; VGPR stores: masked slots store nothing, the row's last TAIL pieces go out
+    // from all lanes (lanes l and l + TAIL store the same bytes), and the row is a scalar base:
+    // writing EXEC or a store's address registers waits for the stores before (s_wait_xcnt).
     constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32, SH = 8 * NP;
-    constexpr int ROW_BYTES = D * (F32 ? 4 : 2);
+    constexpr int ROW_BYTES = D * (F32 ? 4 : 2), TAIL = PIECES % 32;
+    auto piece = [&](auto kc) {
+        constexpr int k = decltype(kc)::value;
+        if constexpr (TAIL && k == NP - 1) return 512 * k + 16 * (lane % TAIL);
+        else return 512 * k + 16 * lane;
+    };
     const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
     char* trash = reinterpret_cast<char*>(kargs.ptr_trash) + (token % 64) * 32 * ROW_BYTES;
     auto row_dst = [&](int dr) {
@@ -223,19 +230,18 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
                 fp32x4_t v[4][NP];
                 static_for<4 * NP>([&](auto c) {
                     constexpr int rr = decltype(c)::value / NP, k = decltype(c)::value % NP;
-                    if (32 * k + lane < PIECES)
-                        v[rr][k] = *reinterpret_cast<const OPUS_LDS_ADDR fp32x4_t*>(
-                            s_out + ob + (8 * wave + r0 + rr) * OP + 16 * lane + 512 * k);
+                    v[rr][k] = *reinterpret_cast<const OPUS_LDS_ADDR fp32x4_t*>(
+                        s_out + ob + (8 * wave + r0 + rr) * OP + piece(opus::number<k>{}));
                 });
                 static_for<4>([&](auto rc) {
                     constexpr int rr = decltype(rc)::value;
                     const int dr = __builtin_amdgcn_readlane(dest, 8 * wave + r0 + rr);
                     if (dr >= 0) {
-                        fp32x4_t* dst = reinterpret_cast<fp32x4_t*>(row_dst(dr));
+                        char* row = reinterpret_cast<char*>(kargs.ptr_partial) + (long)dr * ROW_BYTES;
                         static_for<NP>([&](auto kc) {
-                            constexpr int k = decltype(kc)::value;
-                            if (32 * k + lane < PIECES)
-                                __builtin_nontemporal_store(v[rr][k], dst + 32 * k);
+                            __builtin_nontemporal_store(
+                                v[rr][decltype(kc)::value],
+                                reinterpret_cast<fp32x4_t*>(row + (unsigned)piece(kc)));
                         });
                     }
                 });
