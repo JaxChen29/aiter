@@ -68,6 +68,8 @@ TOPK_MAX = 2048
 H_MAX = 128
 CSR_KV_MAX = 81600  # the transposition CSR keeps a uint16 cursor per KV row in LDS
 UNION_KV_MAX = 81600  # the union pre-pass keeps a byte per KV row in LDS
+# union items or tokens: decided on the union lists of the last this many items
+UNION_SAMPLE = 512
 # ... and counts rows in parts of <= 255 tokens (8-bit counts): at most 255 * 256 tokens per chunk
 CSR_TOKENS_MAX = 255 * 256
 # num_chunks=None: the fewest chunks of at most this many (token, slot) entries (tokens x top-k padded to
@@ -601,9 +603,10 @@ def _union_plan(H, topk, num_kv):
 def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
     that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union).
-    Returns them and (umask, ulen, H, seg) for _run, or None (one host sync) when the lists are
-    less than a third shorter than the tokens' top-k lists: the g H rows of an item then cost dq
-    more than the dropped partial rows save."""
+    Returns them and (umask, ulen, H, seg) for _run, or None when the last UNION_SAMPLE items'
+    lists (one host sync; the other items' run after it) are less than a third shorter than their
+    tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial rows
+    save."""
     T, H, _ = q.shape
     n = -(-T // g)
     pad = n * g - T
@@ -617,13 +620,13 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     umask = torch.empty((n, lp), dtype=torch.uint8, device=q.device)
     ulen = torch.empty(n, dtype=torch.int32, device=q.device)
     idx = F.pad(idx, (0, 0, 0, pad), value=-1) if pad else idx
-    args = (idx.data_ptr(), n, g, idx.shape[1], num_kv, lp)
-    args += (
-        uidx.data_ptr(),
-        umask.data_ptr(),
-        ulen.data_ptr(),
-        _raw_stream(q.get_device()),
-    )
+    topk, stream = idx.shape[1], _raw_stream(q.get_device())
+
+    def union(a, b):  # items a .. b - 1
+        args = (idx[a * g :].data_ptr(), b - a, g, topk, num_kv, lp)
+        args += (uidx[a].data_ptr(), umask[a].data_ptr(), ulen[a:].data_ptr(), stream)
+        _check(ops.union(*args), "union")
+
     e = (
         [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         if timers is not None
@@ -631,11 +634,15 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     )
     if e:
         e[0].record()
-    _check(ops.union(*args), "union")
+    s = max(n - UNION_SAMPLE, 0)
+    union(s, n)
+    use = 3 * int(ulen[s:].sum()) <= 2 * (n - s) * g * topk
+    if use and s:
+        union(0, s)
     if e:
         e[1].record()
         timers.setdefault("union", []).append(tuple(e))
-    if 3 * int(ulen.sum()) > 2 * T * idx.shape[1]:
+    if not use:
         return None
     lse = items(lse, float("inf"))
     return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
