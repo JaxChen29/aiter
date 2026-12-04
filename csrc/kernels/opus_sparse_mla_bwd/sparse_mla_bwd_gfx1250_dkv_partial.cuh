@@ -185,27 +185,28 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     // wave a SIMD at 96 heads).
     constexpr int NBO = NG <= 2 ? 2 : 1;
     // half hh (output half ob) to the partial rows: wave w stores rows 8 w .. 8 w + 7, lane l the
-    // 16 B pieces l + 32 k of a row; masked slots (dest < 0) store nothing.  dest: lane l holds the
-    // block's slots l and 32 + l.  The next block's barrier waits for the async copies (ASYNCcnt)
-    // before the halves are written again.
-    constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32;
+    // 16 B pieces l + 32 k of a row.  dest: lane l holds the block's slots l and 32 + l.  Async
+    // stores: a masked slot (dest < 0) stores its row to trash row `row`, so that every half issues
+    // SH async ops a wave; VGPR stores: masked slots store nothing.
+    constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32, SH = 8 * NP;
+    constexpr int ROW_BYTES = D * (F32 ? 4 : 2);
     const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
     auto row_dst = [&](int dr) {
-        return reinterpret_cast<char*>(kargs.ptr_partial) + (long)dr * D * (F32 ? 4 : 2) +
-               16 * lane;
+        return reinterpret_cast<char*>(kargs.ptr_partial) + (long)dr * ROW_BYTES + 16 * lane;
     };
     auto store_half = [&](int hh, int ob, int dest) {
         if constexpr (NG <= 2) {
             static_for<8>([&](auto rc) {
                 const int row = 8 * wave + decltype(rc)::value;
                 const int dr = __builtin_amdgcn_readlane(dest, row);
-                if (dr >= 0) {
-                    static_for<NP>([&](auto kc) {
-                        constexpr int k = decltype(kc)::value;
-                        if (32 * k + lane < PIECES)
-                            async_store16<512 * k>(row_dst(dr), out_lds + ob + row * OP);
-                    });
-                }
+                char* dst = dr >= 0 ? row_dst(dr)
+                                    : reinterpret_cast<char*>(kargs.ptr_trash) +
+                                          row * ROW_BYTES + 16 * lane;
+                static_for<NP>([&](auto kc) {
+                    constexpr int k = decltype(kc)::value;
+                    if (32 * k + lane < PIECES)
+                        async_store16<512 * k>(dst, out_lds + ob + row * OP);
+                });
             });
         } else {
             static_for<2>([&](auto bc) {
@@ -233,11 +234,20 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         }
     };
 
+    // Async ops of block b, in order: the record copies of block b + 1 (CB a wave), the stores of
+    // half 0 and of half 1 (SH each, async stores).  Block b waits for its records and the stores of
+    // half 0 of block b - 1 at its top, and for the stores of half 1 of block b - 1 before it writes
+    // half 1, so that those run under its first WMMAs.
+    constexpr int CB = 2 * (8 * HP / 128);
     copy_block(0, 0);
     for (int b = 0; b < nblk; ++b) {
         const int x = b & 1;
-        async_lds_barrier();   // block b's records visible; buffer x ^ 1 and the halves free
-        if (b + 1 < nblk) copy_block(b + 1, x ^ 1);
+        const bool next = b + 1 < nblk;
+        if (NG <= 2 && b > 0) wait_async<SH>();
+        else wait_async<0>();
+        wait_lds();
+        lds_barrier();   // block b's records visible; buffer x ^ 1 and half 0 free
+        if (next) copy_block(b + 1, x ^ 1);
         const int dest0 = dest_tok[64 * b + lane], dest1 = dest_tok[64 * b + 32 + lane];
         b_ops bo[NBO];
         static_for<NBO>([&](auto c) { load_b(x, decltype(c)::value, bo[decltype(c)::value]); });
@@ -250,6 +260,10 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         tile(0, 0);
         tile(1, 0);
         wait_lds();
+        if (NG <= 2 && b > 0) {   // half 1 free: the stores of block b - 1 done
+            if (next) wait_async<CB>();
+            else wait_async<0>();
+        }
         lds_barrier();   // half 0 staged
         store_half(0, 0, dest0);
         tile(2, OUT);

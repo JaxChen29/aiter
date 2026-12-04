@@ -547,7 +547,7 @@ def _alloc(
             dtype=torch.float32 if fp32_partial else torch.bfloat16,
             device=device,
         ),
-        "trash": torch.empty((32, 576), dtype=torch.bfloat16, device=device),
+        "trash": torch.empty((32, 576), dtype=torch.float32, device=device),
         "delta": (
             torch.empty((T, H), dtype=torch.float32, device=device) if sink else None
         ),
