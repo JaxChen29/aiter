@@ -189,11 +189,13 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     constexpr int NBO = NG <= 2 ? 2 : 1;
     // half hh (output half ob) to the partial rows: wave w stores rows 8 w .. 8 w + 7, lane l the
     // 16 B pieces l + 32 k of a row.  dest: lane l holds the block's slots l and 32 + l.  Async
-    // stores: a masked slot (dest < 0) stores its row to trash row `row`, so that every half issues
-    // SH async ops a wave; VGPR stores: masked slots store nothing.
+    // stores: a masked slot (dest < 0) stores its row to trash row `row` of set token % 64 (one set
+    // for all tokens made the L2 lines of the 32 rows a hot spot), so that every half issues SH
+    // async ops a wave; VGPR stores: masked slots store nothing.
     constexpr int PIECES = D * (F32 ? 4 : 2) / 16, NP = (PIECES + 31) / 32, SH = 8 * NP;
     constexpr int ROW_BYTES = D * (F32 ? 4 : 2);
     const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
+    char* trash = reinterpret_cast<char*>(kargs.ptr_trash) + (token % 64) * 32 * ROW_BYTES;
     auto row_dst = [&](int dr) {
         return reinterpret_cast<char*>(kargs.ptr_partial) + (long)dr * ROW_BYTES + 16 * lane;
     };
@@ -202,9 +204,7 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             static_for<8>([&](auto rc) {
                 const int row = 8 * wave + decltype(rc)::value;
                 const int dr = __builtin_amdgcn_readlane(dest, row);
-                char* dst = dr >= 0 ? row_dst(dr)
-                                    : reinterpret_cast<char*>(kargs.ptr_trash) +
-                                          row * ROW_BYTES + 16 * lane;
+                char* dst = dr >= 0 ? row_dst(dr) : trash + row * ROW_BYTES + 16 * lane;
                 static_for<NP>([&](auto kc) {
                     constexpr int k = decltype(kc)::value;
                     if (32 * k + lane < PIECES)

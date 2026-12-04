@@ -78,7 +78,7 @@ int sparse_mla_bwd_csr_sort(int64_t indices, int n, int num_kv, int64_t keys, in
                             int64_t stream);
 
 // dkv_partial (K2'): the dKV row of each (token, slot) to partial[dest] (bf16, or fp32 with
-// partial_f32); trash: 73,728 B (32 rows of partial_f32).
+// partial_f32); trash: 4,718,592 B (64 sets of 32 rows of partial_f32).
 int sparse_mla_bwd_dkv_partial(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
                                int64_t partial, int64_t trash, int num_tokens, int num_heads,
                                int topk, int qk_dim, int partial_f32, int q_token_stride,
