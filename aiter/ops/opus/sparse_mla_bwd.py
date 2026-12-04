@@ -68,7 +68,7 @@ TOPK_MAX = 2048
 H_MAX = 128
 CSR_KV_MAX = 81600  # the transposition CSR keeps a uint16 cursor per KV row in LDS
 UNION_KV_MAX = 81600  # the union pre-pass keeps a byte per KV row in LDS
-# union items or tokens: decided on the union lists of the last this many items
+# union items or tokens: decided on the union lists of this many evenly spaced items
 UNION_SAMPLE = 512
 # ... and counts rows in parts of <= 255 tokens (8-bit counts): at most 255 * 256 tokens per chunk
 CSR_TOKENS_MAX = 255 * 256
@@ -604,10 +604,10 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
     that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg
     cut down to the fewest that hold the longest list (a second host sync).
-    Returns them and (umask, ulen, H, seg) for _run, or None when the last UNION_SAMPLE items'
-    lists (one host sync; the other items' run after it) are less than a third shorter than their
-    tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial rows
-    save."""
+    Returns them and (umask, ulen, H, seg) for _run, or None when the lists of UNION_SAMPLE evenly
+    spaced items (one host sync; all items' lists follow it) are less than a third shorter than
+    their tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial
+    rows save."""
     T, H, _ = q.shape
     n = -(-T // g)
     pad = n * g - T
@@ -623,9 +623,9 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     idx = F.pad(idx, (0, 0, 0, pad), value=-1) if pad else idx
     topk, stream = idx.shape[1], _raw_stream(q.get_device())
 
-    def union(a, b):  # items a .. b - 1
-        args = (idx[a * g :].data_ptr(), b - a, g, topk, num_kv, lp)
-        args += (uidx[a].data_ptr(), umask[a].data_ptr(), ulen[a:].data_ptr(), stream)
+    def union(ix, m):  # the lists of the m items of ix, to the first m rows
+        args = (ix.data_ptr(), m, g, topk, num_kv, lp)
+        args += (uidx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), stream)
         _check(ops.union(*args), "union")
 
     e = (
@@ -635,12 +635,14 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     )
     if e:
         e[0].record()
-    s = max(n - UNION_SAMPLE, 0)
-    union(s, n)
-    use = 3 * int(ulen[s:].sum()) <= 2 * (n - s) * g * topk
+    ix = idx.view(n, g * topk)
+    smp = ix[:: max(n // UNION_SAMPLE, 1)].contiguous()
+    m = smp.shape[0]
+    union(smp, m)
+    use = 3 * int(ulen[:m].sum()) <= 2 * m * g * topk
     if use:
-        if s:
-            union(0, s)
+        if m < n:
+            union(ix, n)
         seg = max(1, -(-int(ulen.max()) // seg_len))
         uidx = uidx[:, : seg * seg_len].contiguous()
         umask = umask[:, : seg * seg_len].contiguous()
