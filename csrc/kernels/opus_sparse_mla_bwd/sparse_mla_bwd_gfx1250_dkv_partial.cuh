@@ -149,12 +149,15 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             }
         });
     };
-    // key tile kt into output half ob, row 16 (kt % 2) + l; column tiles n0, n0 + 1 interleave
-    // their WMMA chains (the stock scheduler runs each chain back to back)
+    // key tile kt into output half ob, row 16 (kt % 2) + l; the column tiles of a group interleave
+    // their WMMA chains (the stock scheduler runs each chain back to back), then their C' columns
+    // are staged: up to 64 record heads all NQW tiles are one group, as a staging write right
+    // after a WMMA waits about 30 clk (ATT); with more heads (A in 408 / 544 VGPRs) pairs
+    constexpr int GN = NG <= 2 ? NQW : 2;
     auto compute_tile = [&](int kt, int ob, const b_ops& bo) {
         OPUS_LDS_ADDR char* orow = s_out + ob + (16 * (kt % 2) + lm) * OP;
-        static_for<(NQW + 1) / 2>([&](auto pc) {
-            constexpr int n0 = 2 * decltype(pc)::value, NN = n0 + 1 < NQW ? 2 : 1;
+        static_for<(NQW + GN - 1) / GN>([&](auto pc) {
+            constexpr int n0 = GN * decltype(pc)::value, NN = n0 + GN < NQW ? GN : NQW - n0;
             fp32x8_t c[NN] = {};
             static_for<NG * NN>([&](auto ic) {
                 constexpr int gr = decltype(ic)::value / NN, j = decltype(ic)::value % NN;
