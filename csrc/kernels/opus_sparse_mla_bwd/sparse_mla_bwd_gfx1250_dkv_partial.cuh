@@ -34,7 +34,10 @@ struct dkv_partial_layout {
     static constexpr int NQW = T::QK_DIM / 64;   // column tiles per wave
 };
 
-// seg: tokens per Q / dO row set (the segments of a union item, sparse_mla_bwd_gfx1250_union.cuh)
+// seg: tokens per Q / dO row set (the segments of a union item, sparse_mla_bwd_gfx1250_union.cuh).
+// Workgroup b runs token (b % items) seg + b / items (items = num_tokens / seg), segment-major:
+// workgroups go to the XCDs round-robin, and with token order an item's segment s always went to
+// XCD s, while only an item's first segments hold slots (3 of 8 XCDs busy at 8 segments).
 template<class T, int HP, int OCC, bool F32>
 __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     sparse_mla_bwd_dkv_partial_kargs kargs, int seg) {
@@ -49,7 +52,8 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     OPUS_LDS_ADDR char* s_rec = (OPUS_LDS_ADDR char*)rec_smem;
     OPUS_LDS_ADDR int* s_last = (OPUS_LDS_ADDR int*)last_smem;
 
-    const int token = opus::block_id_x(), tid = opus::thread_id_x();
+    const int items = kargs.num_tokens / seg, b = opus::block_id_x();
+    const int qt = b % items, token = qt * seg + b / items, tid = opus::thread_id_x();
     const int lane = tid % WAVE, g = lane / 16, lm = lane % 16;
     const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE);
     const int num_heads = kargs.num_heads, topk = kargs.topk;
@@ -69,7 +73,6 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     const int nblk = __builtin_amdgcn_readfirstlane(last + 1);
 
     // ---- A fragments: Q^T / dO^T [16 d x 32 heads] per head group (heads >= H: zero rows) ----
-    const int qt = token / seg;
     auto g_q = opus::make_gmem(kargs.ptr_q + (long)qt * kargs.q_token_stride,
                                (unsigned)(((num_heads - 1) * kargs.q_head_stride + D) * 2));
     auto g_do = opus::make_gmem(kargs.ptr_do + (long)qt * kargs.do_token_stride,
