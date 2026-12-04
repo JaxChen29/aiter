@@ -377,19 +377,26 @@ __device__ __forceinline__ void dq_impl(const sparse_mla_bwd_dq_kargs& kargs,
     else tiles(opus::bool_constant<false>{});
 
     // dQ: head group G, rows 8 g + j of the C tile; column l % 16 of tile i
+    // A WMMA with B = I transposes a C tile (as A, lane l's 8 values are row l % 16, the tile
+    // column, over the K slots of the heads 8 g ..): lane l gets the tile columns 8 g .. 8 g + 7 of
+    // head 16 G + l % 16, 8 consecutive dims, stored as 16 B (exact: dQ is bf16 anyway)
     auto g_dq = opus::make_gmem(kargs.ptr_dq + (long)token * num_heads * D,
                                 (unsigned)(num_heads * D * 2));
+    bf16x16_t ident{};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) ident[j] = (bf16_t)(8 * g + j == lm ? 1.f : 0.f);
     static_for<NI>([&](auto ic) {
         constexpr int i = decltype(ic)::value;
-        const int col = i < 8 ? 8 * (16 * (i / 2) + 4 * (i % 2) + wave) + lm + (lm < 8 ? 0 : 56)
-                              : 8 * (64 + 2 * wave) + lm;
+        const int d0 =
+            i < 8 ? 8 * (16 * (i / 2) + 4 * (i % 2) + wave) + 64 * g : 512 + 16 * wave + 8 * g;
         static_for<NGR>([&](auto gc) {
             constexpr int G = decltype(gc)::value;
-            const int hb = head0 + 16 * G + 8 * g;
+            bf16x16_t a{};
 #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                g_dq.template store<1>((bf16_t)acc[G][i][j],
-                                       hb + j < num_heads ? (hb + j) * D + col : OOB);
+            for (int j = 0; j < 8; ++j) a[j] = (bf16_t)acc[G][i][j];
+            const int h = head0 + 16 * G + lm;
+            g_dq.template store<8>(to_bf16x8(wmma(a, ident, fp32x8_t{})),
+                                   h < num_heads ? h * D + d0 : OOB);
         });
     });
 }
