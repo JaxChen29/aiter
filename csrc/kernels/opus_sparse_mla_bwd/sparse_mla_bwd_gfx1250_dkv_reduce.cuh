@@ -242,11 +242,16 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
             reduce_row_sum_f32<T>(reinterpret_cast<const fp32x4_t*>(partial), e0, e1, L, v);
         else reduce_row_sum<T>(reinterpret_cast<const bf16x8_t*>(partial), e0, e1, L, v);
     };
+    // adding to fp32 rows (no bf16 out), a row without partial rows keeps its value
+    auto store = [&](int r, const row_part& v) {
+        if (!(accumulate && !out16 && row_ptr[r] == row_ptr[r + 1]))
+            reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16, accumulate);
+    };
     // a row that begins and ends in this CTA
     auto complete = [&](int r, const row_part& v) {
         const int q = r - rs;
         if (q < REDUCE_STAGE_ROWS) reduce_part_put<T>(stage[q], L, v);
-        else reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16, accumulate);
+        else store(r, v);
     };
     // phase A: the wave's row pieces (flags as on gfx950: 1 / 2 wp[w][0], 4 wp[w][1])
     int fl = 0;
@@ -301,7 +306,7 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
     for (int q = w; q < n; q += REDUCE_WAVES) {
         row_part v = row_part{};
         reduce_part_add<T>(stage[q], L, v);
-        reduce_row_store<T>(rs + q, L, v, dkv, dkv_stride, out16, accumulate);
+        store(rs + q, v);
     }
 }
 // Rows that go past their first CTA: last piece of the CTA where the row begins + first pieces of
