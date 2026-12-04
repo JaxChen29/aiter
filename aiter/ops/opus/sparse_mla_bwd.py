@@ -602,7 +602,8 @@ def _union_plan(H, topk, num_kv):
 
 def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
-    that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union).
+    that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg
+    cut down to the fewest that hold the longest list (a second host sync).
     Returns them and (umask, ulen, H, seg) for _run, or None when the last UNION_SAMPLE items'
     lists (one host sync; the other items' run after it) are less than a third shorter than their
     tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial rows
@@ -637,8 +638,12 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     s = max(n - UNION_SAMPLE, 0)
     union(s, n)
     use = 3 * int(ulen[s:].sum()) <= 2 * (n - s) * g * topk
-    if use and s:
-        union(0, s)
+    if use:
+        if s:
+            union(0, s)
+        seg = max(1, -(-int(ulen.max()) // seg_len))
+        uidx = uidx[:, : seg * seg_len].contiguous()
+        umask = umask[:, : seg * seg_len].contiguous()
     if e:
         e[1].record()
         timers.setdefault("union", []).append(tuple(e))
