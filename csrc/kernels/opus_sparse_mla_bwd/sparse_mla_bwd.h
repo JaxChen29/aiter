@@ -49,7 +49,7 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
 // [num_items * g, topk]) into uidx (int32, -1 past the length) and umask (the item's tokens per
 // entry, bit i: token i) [num_items, lp], lengths into ulen [num_items]; num_kv <= 81600, lp a
 // multiple of 64 >= g * topk, g * topk <= 16384.  dq_union: dq of num_tokens items as tokens of
-// num_heads = g * tok_heads heads over the lists (topk = lp <= 16384); tok_heads 0 is dq.
+// num_heads = g * tok_heads <= 128 heads over the lists (topk = lp <= 16384); tok_heads 0 is dq.
 // dkv_partial_seg: dkv_partial whose token t takes the Q / dO rows of t / seg.
 int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_kv, int lp,
                          int64_t uidx, int64_t umask, int64_t ulen, int64_t stream);

@@ -584,11 +584,13 @@ def _alloc(
 
 
 def _union_plan(H, topk, num_kv):
-    """Union items (gfx1250): g = 64 // H consecutive tokens (H <= 32) run as one item of g H rows
-    over the union of their top-k lists, so that an entry shared by neighbouring tokens gets one
-    partial row; the CSR and dkv_partial take an item's list as seg tokens of seg_len <= TOPK_MAX
-    entries. Returns (g, seg, seg_len), or None to run tokens."""
-    g = 64 // H
+    """Union items (gfx1250): g consecutive tokens run as one item of g H rows over the union of
+    their top-k lists, so that an entry shared by neighbouring tokens gets one partial row: g =
+    64 // H up to 32 heads (one dq CTA), 96 // H up to 48 (two; at 128 rows dkv_partial costs
+    more than the dropped rows save), none above. The CSR and dkv_partial take an item's list as
+    seg tokens of seg_len <= TOPK_MAX entries. Returns (g, seg, seg_len), or None to run
+    tokens."""
+    g = 64 // H if H <= 32 else 96 // H
     if base_gfx_arch(get_gfx()) != "gfx1250" or g < 2 or num_kv > UNION_KV_MAX:
         return None
     # a list holds at most g * topk entries (repeats included)

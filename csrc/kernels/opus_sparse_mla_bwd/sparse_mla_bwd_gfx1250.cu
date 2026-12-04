@@ -58,20 +58,24 @@ void dq_launch_ngr(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_a
 
 // dq: one CTA of 64 heads per token up to 64 heads, else 2 CTAs per token on an XCD-paired 1D grid
 // (dq_cta); ngr: the 16-head groups of the (last) CTA that hold heads < H.  Union items
-// (u.tok_heads > 0): one CTA per item.
-template<class T>
-int dq_launch(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_args& u,
-              hipStream_t s) {
+// (u.tok_heads > 0) are tokens of their rows.
+template<class T, bool UNION>
+void dq_launch_rows(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_args& u,
+                    hipStream_t s) {
     const int H = kargs.num_heads;
-    if (u.tok_heads) {
-        dq_launch_ngr<T, false, true>(kargs, u, dim3(kargs.num_tokens), (H + 15) / 16, s);
-    } else if (H <= 64) {
-        dq_launch_ngr<T, false, false>(kargs, u, dim3(kargs.num_tokens), (H + 15) / 16, s);
+    if (H <= 64) {
+        dq_launch_ngr<T, false, UNION>(kargs, u, dim3(kargs.num_tokens), (H + 15) / 16, s);
     } else {
         constexpr int XCDS = SPARSE_MLA_BWD_NUM_XCDS;
         const dim3 grid((kargs.num_tokens + XCDS - 1) / XCDS * 2 * XCDS);
-        dq_launch_ngr<T, true, false>(kargs, u, grid, (H - 64 + 15) / 16, s);
+        dq_launch_ngr<T, true, UNION>(kargs, u, grid, (H - 64 + 15) / 16, s);
     }
+}
+template<class T>
+int dq_launch(const sparse_mla_bwd_dq_kargs& kargs, const g1250::dq_union_args& u,
+              hipStream_t s) {
+    if (u.tok_heads) dq_launch_rows<T, true>(kargs, u, s);
+    else dq_launch_rows<T, false>(kargs, u, s);
     return (int)hipGetLastError();
 }
 
@@ -161,7 +165,7 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
                                    stream);
 }
 
-// dq of union items (sparse_mla_bwd_gfx1250_union.cuh): num_tokens items of num_heads = g H <= 64
+// dq of union items (sparse_mla_bwd_gfx1250_union.cuh): num_tokens items of num_heads = g H <= 128
 // rows, indices / umask the union lists of topk <= 8 * 2048 entries, ulen their lengths; with
 // tok_heads = 0 the dq of tokens.
 int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse,
@@ -176,7 +180,7 @@ int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int6
     if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
     if (topk > (tok_heads ? 8 : 1) * d576_t::TOPK_MAX || topk % d576_t::BLOCK_KEYS)
         return SPARSE_MLA_BWD_ERR_TOPK;
-    if (num_heads < 1 || num_heads > (tok_heads ? 64 : 128)) return SPARSE_MLA_BWD_ERR_SHAPE;
+    if (num_heads < 1 || num_heads > 128) return SPARSE_MLA_BWD_ERR_SHAPE;
     if (tok_heads && (!umask || !ulen)) return SPARSE_MLA_BWD_ERR_ARGS;
     if (num_kv < 1 || (int64_t)num_kv * qk_dim * 2 >= (int64_t(1) << 32))
         return SPARSE_MLA_BWD_ERR_SHAPE;
