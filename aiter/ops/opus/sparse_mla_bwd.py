@@ -313,6 +313,12 @@ _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
 
 
 @functools.cache
+def _side_stream(device):
+    """The second stream of _run (the dkv stages), one per device."""
+    return torch.cuda.Stream(device)
+
+
+@functools.cache
 def _ops():
     """The module of the GPU; on gfx950 with its code object (the register-pinned dq /
     dkv_partial) loaded once."""
@@ -537,13 +543,15 @@ def _chunk_bounds(T, topk, num_chunks, seg=1):
 def _alloc(
     ops, T, H, d_qk, topk, num_kv, tc, passes, device, dkv_out, fp32_partial, sink
 ):
-    """The per-call workspace: P / dS records, partial rows, csr and dkv_reduce buffers of one
+    """The per-call workspace: P / dS records (two chunks' with more than one: dq of a chunk writes
+    while dkv_partial of the one before reads), partial rows, csr and dkv_reduce buffers of one
     chunk of at most ``tc`` tokens (``passes`` chunks in all)."""
     hr = ops.record_heads(H)
+    nrec = min(passes, 2)
     buf = {
         "dq": torch.empty((T, H, d_qk), dtype=torch.bfloat16, device=device),
-        "p": torch.empty((tc, hr, topk), dtype=torch.bfloat16, device=device),
-        "ds": torch.empty((tc, hr, topk), dtype=torch.bfloat16, device=device),
+        "p": torch.empty((nrec, tc, hr, topk), dtype=torch.bfloat16, device=device),
+        "ds": torch.empty((nrec, tc, hr, topk), dtype=torch.bfloat16, device=device),
         "partial": torch.empty(
             (tc, topk, d_qk),
             dtype=torch.float32 if fp32_partial else torch.bfloat16,
@@ -676,34 +684,43 @@ def _run(
     from _layouts, or with items = (umask, ulen, H, seg) from _union_items: the tokens are union
     items, and the CSR and dkv_partial take an item's list as seg tokens.
 
+    With more than one chunk dq runs on the caller's stream and the other stages on a second one,
+    which the caller's stream joins at the end: dq of chunk i + 1 runs beside the dkv stages of
+    chunk i (dq is bound by its issue and latency, they by HBM).
+
     timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
     """
     T, H, d_qk = q.shape
     num_kv, topk = kv2.shape[0], idx.shape[1]
     seg = items[3] if items else 1
-    device = q.get_device()
-    stream = _raw_stream(device)
+    main = torch.cuda.current_stream(q.device)
+    side = _side_stream(q.device) if len(bounds) > 2 else main
     fp32_partial = int(buf["partial"].dtype == torch.float32)
     q_st, q_sh, _ = _strides(q)
     o_st, o_sh, _ = _strides(o)
     do_st, do_sh, _ = _strides(do)
     lse_st, lse_sh = _strides(lse)
 
-    def launch(stage, op, *args):
+    def launch(stage, s, op, *args):
         if timers is None:
-            _check(op(*args), stage)
+            _check(op(*args, s.cuda_stream), stage)
             return
         e0 = torch.cuda.Event(enable_timing=True)
         e1 = torch.cuda.Event(enable_timing=True)
-        e0.record()
-        _check(op(*args), stage)
-        e1.record()
+        e0.record(s)
+        _check(op(*args, s.cuda_stream), stage)
+        e1.record(s)
         timers.setdefault(stage, []).append((e0, e1))
 
     delta = buf["delta"]
-    for c0, c1 in itertools.pairwise(bounds):
+    side.wait_stream(main)
+    freed = [None, None]  # dkv_partial done with the records of buffer i % 2
+    for i, (c0, c1) in enumerate(itertools.pairwise(bounds)):
         n = c1 - c0
         qc, oc, doc, lc, ic = q[c0:c1], o[c0:c1], do[c0:c1], lse[c0:c1], idx[c0:c1]
+        p, ds = buf["p"][i % 2], buf["ds"][i % 2]
+        if freed[i % 2] is not None:
+            main.wait_event(freed[i % 2])
         dq_args = (
             qc.data_ptr(),
             kv2.data_ptr(),
@@ -712,8 +729,8 @@ def _run(
             lc.data_ptr(),
             ic.data_ptr(),
             buf["dq"][c0:c1].data_ptr(),
-            buf["p"].data_ptr(),
-            buf["ds"].data_ptr(),
+            p.data_ptr(),
+            ds.data_ptr(),
             0 if delta is None else delta[c0:c1].data_ptr(),
             n,
             H,
@@ -734,18 +751,19 @@ def _run(
             umask, ulen, tok_heads, _ = items
             launch(
                 "dq",
+                main,
                 ops.dq_union,
                 *dq_args,
                 umask[c0:c1].data_ptr(),
                 ulen[c0:c1].data_ptr(),
                 tok_heads,
-                stream,
             )
         else:
-            launch("dq", ops.dq, *dq_args, stream)
+            launch("dq", main, ops.dq, *dq_args)
         if "csr_ws" in buf:
             launch(
                 "csr",
+                side,
                 ops.csr_transpose,
                 ic.data_ptr(),
                 n * seg,
@@ -754,11 +772,11 @@ def _run(
                 buf["csr_dest"].data_ptr(),
                 buf["csr_row_ptr"].data_ptr(),
                 buf["csr_ws"].data_ptr(),
-                stream,
             )
         else:
             launch(
                 "csr",
+                side,
                 ops.csr_sort,
                 ic.data_ptr(),
                 n * topk,
@@ -769,13 +787,13 @@ def _run(
                 buf["csr_temp"].data_ptr(),
                 buf["csr_temp"].numel(),
                 buf["csr_dest"].data_ptr(),
-                stream,
             )
+        side.wait_stream(main)  # this chunk's records
         partial_args = (
             qc.data_ptr(),
             doc.data_ptr(),
-            buf["p"].data_ptr(),
-            buf["ds"].data_ptr(),
+            p.data_ptr(),
+            ds.data_ptr(),
             buf["csr_dest"].data_ptr(),
             buf["partial"].data_ptr(),
             buf["trash"].data_ptr(),
@@ -790,9 +808,11 @@ def _run(
             do_sh,
         )
         if items:
-            launch("dkv_partial", ops.dkv_partial_seg, *partial_args, seg, stream)
+            launch("dkv_partial", side, ops.dkv_partial_seg, *partial_args, seg)
         else:
-            launch("dkv_partial", ops.dkv_partial, *partial_args, stream)
+            launch("dkv_partial", side, ops.dkv_partial, *partial_args)
+        freed[i % 2] = torch.cuda.Event()
+        freed[i % 2].record(side)
         # dkv_reduce: with dkv_out every chunk adds to it; else the fp32 sum of the chunks lives
         # in dkv_acc (none with one chunk) and the last chunk writes bf16
         first, last = c0 == 0, c1 == T
@@ -804,6 +824,7 @@ def _run(
             dst, out16, acc = buf["dkv_acc"], None, not first
         launch(
             "dkv_reduce",
+            side,
             ops.dkv_reduce,
             buf["partial"].data_ptr(),
             buf["csr_row_ptr"].data_ptr(),
@@ -816,8 +837,8 @@ def _run(
             buf["reduce_ws"].data_ptr(),
             n * topk,
             d_qk if dst is None or num_kv == 1 else dst.stride(0),
-            stream,
         )
+    main.wait_stream(side)
 
 
 def _sparse_mla_bwd_impl(
