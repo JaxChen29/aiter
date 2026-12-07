@@ -29,8 +29,13 @@ struct dkv_partial_layout {
     static constexpr int QP = T::QK_DIM * 2 + 16, DP = T::V_DIM * 2 + 16;   // staging rows
     static constexpr int OP = T::QK_DIM * (F32 ? 4 : 2) + 16;               // output row
     static constexpr int OUT = 32 * OP;                                     // a half block
+    // output halves: 3 in rotation with async stores of bf16 rows at 48 / 64 record heads (two
+    // halves' stores in flight; fp32 rows would put 80 stores past ASYNCcnt's 63, and at 16 / 32
+    // heads the third half would keep a token-mode dq CTA (211 KB of LDS) off the WGP)
+    static constexpr bool ROT = NG == 2 && !F32;
+    static constexpr int NOB = ROT ? 3 : 2;
     static constexpr int STAGE = 32 * QP + 32 * DP;
-    static constexpr int OUT_SMEM = 2 * OUT > STAGE ? 2 * OUT : STAGE;
+    static constexpr int OUT_SMEM = NOB * OUT > STAGE ? NOB * OUT : STAGE;
     static constexpr int NQW = T::QK_DIM / 64;   // column tiles per wave
 };
 
@@ -250,19 +255,29 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     };
 
     // Async ops of block b, in order: the record copies of block b + 1 (CB a wave), the stores of
-    // half 0 and of half 1 (SH each, async stores).  Block b waits for its records and the stores of
-    // half 0 of block b - 1 at its top, and for the stores of half 1 of block b - 1 before it writes
-    // half 1, so that those run under its first WMMAs.  A block's dest values are read a block
-    // ahead.
+    // half 0 and of half 1 (SH each, async stores).  ROT: half h of block b goes to output buffer
+    // (2 b + h) % 3; block b waits for its records at its top (the stores of block b - 1 may still
+    // run), and before it writes its half 1 for the stores of half 0 of block b - 1 (that buffer's
+    // last), so that a block's stores run under the next block's WMMAs.  Else (two buffers) block
+    // b waits for its records and the stores of half 0 of block b - 1 at its top, and for those of
+    // half 1 before it writes its half 1.  A block's dest values are read a block ahead.
     constexpr int CB = 2 * (8 * HP / 128);
+    constexpr bool ROT = LY::ROT;
     int dn0 = dest_tok[lane], dn1 = dest_tok[32 + lane];
     for (int b = 0; b < nblk; ++b) {
         const int x = b & 1;
         const bool next = b + 1 < nblk;
-        if (NG <= 2 && b > 0) wait_async<SH>();
-        else wait_async<0>();
+        const int ob0 = ROT ? 2 * b % 3 * OUT : 0, ob1 = ROT ? (2 * b + 1) % 3 * OUT : OUT;
+        if constexpr (ROT) {
+            if (b > 0) wait_async<2 * SH>();
+            else wait_async<0>();
+        } else if (NG <= 2 && b > 0) {
+            wait_async<SH>();
+        } else {
+            wait_async<0>();
+        }
         wait_lds();
-        lds_barrier();   // block b's records visible; buffer x ^ 1 and half 0 free
+        lds_barrier();   // block b's records visible; buffer x ^ 1 and the half-0 buffer free
         const int dest0 = dn0, dest1 = dn1;
         if (next) {
             copy_block(b + 1, x ^ 1);
@@ -277,20 +292,26 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             compute_tile(kt, ob, cur);
             if (NBO == 2 && kt + 2 < 4) load_b(x, kt + 2, cur);
         };
-        tile(0, 0);
-        tile(1, 0);
+        tile(0, ob0);
+        tile(1, ob0);
         wait_lds();
-        if (NG <= 2 && b > 0) {   // half 1 free: the stores of block b - 1 done
-            if (next) wait_async<CB>();
-            else wait_async<0>();
+        if (NG <= 2 && b > 0) {   // the half-1 buffer free: its last stores done
+            if constexpr (ROT) {
+                if (next) wait_async<SH + CB>();
+                else wait_async<SH>();
+            } else if (next) {
+                wait_async<CB>();
+            } else {
+                wait_async<0>();
+            }
         }
         lds_barrier();   // half 0 staged
-        store_half(0, 0, dest0);
-        tile(2, OUT);
-        tile(3, OUT);
+        store_half(0, ob0, dest0);
+        tile(2, ob1);
+        tile(3, ob1);
         wait_lds();
         lds_barrier();   // half 1 staged
-        store_half(1, OUT, dest1);
+        store_half(1, ob1, dest1);
     }
     if constexpr (NG <= 2) wait_async<0>();   // the last copies read LDS
 }
