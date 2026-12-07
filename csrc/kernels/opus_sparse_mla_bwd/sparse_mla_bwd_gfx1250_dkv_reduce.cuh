@@ -33,48 +33,71 @@ __device__ __forceinline__ void add8(float (&s)[8], const bf16x8_t& v) {
 }
 // Sum of one KV row's bf16 partial rows [e0, e1) in row order.  Groups of 8 rows: lane L reads
 // chunks L and 32 + L of each row (512 B an instruction), and chunk 64 + L % 8 of rows L / 8 and
-// 4 + L / 8; the tail chunks are summed per lane, then over the 4 lanes of a chunk.
+// 4 + L / 8; the tail chunks are summed per lane, then over the 4 lanes of a chunk.  A load is a
+// wave-uniform row base plus the lane's fixed offset (the row and chunk parts immediates), and
+// the next group's loads go out before a group is summed: a 64-bit address per load waited for
+// the loads before it (s_wait_xcnt), and summing a group before loading the next left 18 loads a
+// wave in flight.
 template<class T>
 __device__ __forceinline__ void reduce_row_sum(const bf16x8_t* src, int e0, int e1, int L,
                                                row_part& r) {
-    auto ld = [&](int row, int c) {
-        return __builtin_nontemporal_load(src + (long)row * T::ROW_CHUNKS + c);
-    };
     constexpr bool TAIL = T::QK_DIM > 512;
-    float a[8] = {}, b[8] = {}, t[8] = {};
-    const int tc = 64 + L % 8, tr = L / 8;
-    int e = e0;
-    for (; e + 8 <= e1; e += 8) {
+    constexpr int RB = T::ROW_CHUNKS * 16;   // bytes of a partial row
+    const char* s = reinterpret_cast<const char*>(src);
+    const unsigned oa = 16 * L, ot = L / 8 * RB + 16 * (64 + L % 8);
+    auto ld = [&](int row, unsigned off) {
+        return __builtin_nontemporal_load(
+            reinterpret_cast<const bf16x8_t*>(s + (long)row * RB + off));
+    };
+    struct group {
         bf16x8_t va[8], vb[8], vt[2];
+    };
+    auto load = [&](int e, group& g) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            va[i] = ld(e + i, L);
-            vb[i] = ld(e + i, 32 + L);
+            g.va[i] = ld(e, i * RB + oa);
+            g.vb[i] = ld(e, i * RB + 512 + oa);
         }
         if constexpr (TAIL) {
-            vt[0] = ld(e + tr, tc);
-            vt[1] = ld(e + 4 + tr, tc);
+            g.vt[0] = ld(e, ot);
+            g.vt[1] = ld(e, 4 * RB + ot);
         }
+    };
+    float a[8] = {}, b[8] = {}, t[8] = {};
+    auto add = [&](const group& g) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            add8(a, va[i]);
-            add8(b, vb[i]);
+            add8(a, g.va[i]);
+            add8(b, g.vb[i]);
         }
         if constexpr (TAIL) {
-            add8(t, vt[0]);
-            add8(t, vt[1]);
+            add8(t, g.vt[0]);
+            add8(t, g.vt[1]);
         }
+    };
+    const int ng = (e1 - e0) / 8;
+    int e = e0;
+    group g0, g1;
+    if (ng > 0) load(e, g0);
+    for (int k = 0; k < ng; k += 2) {
+        if (k + 1 < ng) load(e + 8, g1);
+        add(g0);
+        e += 8;
+        if (k + 1 == ng) break;
+        if (k + 2 < ng) load(e + 8, g0);
+        add(g1);
+        e += 8;
     }
     const int rem = e1 - e;   // 0 .. 7 rows left
 #pragma unroll
     for (int i = 0; i < 7; ++i)
         if (i < rem) {
-            add8(a, ld(e + i, L));
-            add8(b, ld(e + i, 32 + L));
+            add8(a, ld(e, i * RB + oa));
+            add8(b, ld(e, i * RB + 512 + oa));
         }
     if constexpr (TAIL) {
-        if (tr < rem) add8(t, ld(e + tr, tc));
-        if (4 + tr < rem) add8(t, ld(e + 4 + tr, tc));
+        if (L / 8 < rem) add8(t, ld(e, ot));
+        if (4 + L / 8 < rem) add8(t, ld(e, 4 * RB + ot));
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             t[j] += opus::shfl(t[j], L ^ 8, WAVE);
