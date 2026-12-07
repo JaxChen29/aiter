@@ -60,27 +60,29 @@ __device__ __forceinline__ bf16x8_t to_bf16x8(fp32x8_t v) {
     for (int j = 0; j < 8; ++j) r[j] = (bf16_t)v[j];
     return r;
 }
-// 16 B from global address g to LDS byte address lds (both per lane); IOFF moves both.  The LDS
-// address is an integer, so the copy has no alias scope and the waitcnt pass does not make the
-// scoped LDS reads wait for it: the kernels wait for it themselves (s_wait_asynccnt).
-template<int IOFF = 0>
+// 16 B from global address g to LDS byte address lds (both per lane); IOFF moves both, CPOL is
+// the cache policy (1: non-temporal, for data used once).  The LDS address is an integer, so the
+// copy has no alias scope and the waitcnt pass does not make the scoped LDS reads wait for it:
+// the kernels wait for it themselves (s_wait_asynccnt).
+template<int IOFF = 0, int CPOL = 0>
 __device__ __forceinline__ void async_copy16(const void* g, unsigned lds) {
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_amdgcn_global_load_async_to_lds_b128(
         (__attribute__((address_space(1))) i32x4_t*)(g),
-        (OPUS_LDS_ADDR i32x4_t*)(__UINTPTR_TYPE__)lds, IOFF, 0);
+        (OPUS_LDS_ADDR i32x4_t*)(__UINTPTR_TYPE__)lds, IOFF, CPOL);
 #else
     (void)g;
     (void)lds;
 #endif
 }
-// 16 B from LDS byte address lds to global address g (both per lane); IOFF moves both.
-template<int IOFF = 0>
+// 16 B from LDS byte address lds to global address g (both per lane); IOFF moves both, CPOL as
+// for async_copy16.
+template<int IOFF = 0, int CPOL = 0>
 __device__ __forceinline__ void async_store16(void* g, unsigned lds) {
 #if defined(__HIP_DEVICE_COMPILE__)
     __builtin_amdgcn_global_store_async_from_lds_b128(
         (__attribute__((address_space(1))) i32x4_t*)(g),
-        (OPUS_LDS_ADDR i32x4_t*)(__UINTPTR_TYPE__)lds, IOFF, 0);
+        (OPUS_LDS_ADDR i32x4_t*)(__UINTPTR_TYPE__)lds, IOFF, CPOL);
 #else
     (void)g;
     (void)lds;

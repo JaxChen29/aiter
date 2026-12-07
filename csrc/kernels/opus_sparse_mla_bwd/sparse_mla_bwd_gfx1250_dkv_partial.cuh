@@ -82,8 +82,8 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
             const int c = tid + 128 * decltype(kc)::value, o = c / HP, h = c % HP;
             const unsigned l = rec_lds + x * 2 * RT + o * QS + h * 16;
             const long go = (long)b * 64 * HP * 2 + c * 16;
-            async_copy16(g_rds + go, l);
-            async_copy16(g_rp + go, l + RT);
+            async_copy16<0, 1>(g_rds + go, l);
+            async_copy16<0, 1>(g_rp + go, l + RT);
         });
     };
     copy_block(0, 0);
@@ -221,7 +221,7 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
                 static_for<NP>([&](auto kc) {
                     constexpr int k = decltype(kc)::value;
                     if (32 * k + lane < PIECES)
-                        async_store16<512 * k>(dst, out_lds + ob + row * OP);
+                        async_store16<512 * k, 1>(dst, out_lds + ob + row * OP);
                 });
             });
         } else {
