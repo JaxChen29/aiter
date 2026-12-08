@@ -4,15 +4,16 @@
 // Sparse MLA training backward on gfx1250 (MI450, bf16): the host entry points of
 // sparse_mla_bwd.h and the kernels, all built stock into the JIT module (there is no code object).
 // The pipeline, the launch shapes and the workspaces are those of gfx950 (sparse_mla_bwd.cu); the
-// P / dS records hold 8 keys instead of 4 (sparse_mla_bwd_gfx1250_common.cuh).  The CSR and d_sink
-// kernels are arch-neutral and shared with gfx950.
+// P / dS records hold 8 keys instead of 4 (sparse_mla_bwd_gfx1250_common.cuh).  The transposition
+// CSR has gfx1250 kernels (sparse_mla_bwd_gfx1250_csr.cuh); the sort fallback and d_sink kernels
+// are arch-neutral and shared with gfx950.
 #include <hip/hip_runtime.h>
 
 #include <atomic>
 #include <rocprim/rocprim.hpp>
 
 #include "sparse_mla_bwd.h"
-#include "sparse_mla_bwd_gfx950_csr.cuh"
+#include "sparse_mla_bwd_gfx1250_csr.cuh"
 #include "sparse_mla_bwd_gfx950_dsink.cuh"
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 #include "sparse_mla_bwd_gfx1250_dkv_reduce.cuh"
@@ -252,21 +253,21 @@ int sparse_mla_bwd_csr_transpose(int64_t indices, int num_tokens, int topk, int 
     unsigned* off = hist + (size_t)256 * nw;
     int* local = (int*)(off + (size_t)256 * 2 * nw);
     int* blocksum = local + 4 * (size_t)nw;
-    const int nblk = (nw + g950::CSR_OFFSETS_BLOCK_SIZE - 1) / g950::CSR_OFFSETS_BLOCK_SIZE;
+    const int nblk = (nw + g1250::CSR_OFF_WORDS - 1) / g1250::CSR_OFF_WORDS;
     static bool attr = false;
     if (!attr) {
-        (void)hipFuncSetAttribute((const void*)g950::csr_count_kernel,
+        (void)hipFuncSetAttribute((const void*)g1250::csr_count_kernel,
                                   hipFuncAttributeMaxDynamicSharedMemorySize, g950::CSR_KV_MAX);
-        (void)hipFuncSetAttribute((const void*)g950::csr_scatter_kernel,
-                                  hipFuncAttributeMaxDynamicSharedMemorySize, 160 * 1024);
+        (void)hipFuncSetAttribute((const void*)g1250::csr_scatter_kernel,
+                                  hipFuncAttributeMaxDynamicSharedMemorySize, 168 * 1024);
         attr = true;
     }
-    hipLaunchKernelGGL(g950::csr_count_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE), nw * 4,
-                       s, ptr_of<const int>(indices), num_tokens, topk, tokens_per_part, num_kv,
-                       hist);
-    hipLaunchKernelGGL(g950::csr_offsets_kernel, dim3(nblk), dim3(g950::CSR_OFFSETS_BLOCK_SIZE), 0,
-                       s, hist, num_parts, nw, off, local, blocksum);
-    hipLaunchKernelGGL(g950::csr_scatter_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE),
+    hipLaunchKernelGGL(g1250::csr_count_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE),
+                       nw * 4, s, ptr_of<const int>(indices), num_tokens, topk, tokens_per_part,
+                       num_kv, hist);
+    hipLaunchKernelGGL(g1250::csr_offsets_kernel, dim3(nblk), dim3(g1250::CSR_OFFSETS_BLOCK_SIZE),
+                       0, s, hist, num_parts, nw, off, local, blocksum);
+    hipLaunchKernelGGL(g1250::csr_scatter_kernel, dim3(num_parts), dim3(g950::CSR_BLOCK_SIZE),
                        nw * 8 + (nblk + 1) * 4, s, ptr_of<const int>(indices), num_tokens, topk,
                        tokens_per_part, num_kv, off, (const int*)local, (const int*)blocksum,
                        ptr_of<int>(row_ptr), ptr_of<int>(dest));
