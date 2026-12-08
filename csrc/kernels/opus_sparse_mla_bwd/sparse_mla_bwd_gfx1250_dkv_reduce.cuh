@@ -179,19 +179,17 @@ __device__ __forceinline__ void reduce_part_add(const fp32x4_t* p, int L, row_pa
 __device__ __forceinline__ bf16x8_t to_bf16x8(const fp32x4_t& x, const fp32x4_t& y) {
     return to_bf16x8(fp32x8_t{x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]});
 }
-// KV row r: dkv + r * dkv_stride (fp32), out16 + r * QK_DIM (bf16, dense).
+// KV row r: dkv + r * dkv_stride (fp32), or out16 + r * QK_DIM (bf16, dense).
 template<class T>
-__device__ __forceinline__ void reduce_row_store(int r, int L, row_part v, float* dkv,
-                                                 int dkv_stride, bf16_t* out16, int accumulate) {
-    fp32x4_t* d = reinterpret_cast<fp32x4_t*>(dkv + (long)r * dkv_stride);
-    if (accumulate) reduce_part_add<T>(d, L, v);
+__device__ __forceinline__ void reduce_row_store(int r, int L, const row_part& v, float* dkv,
+                                                 int dkv_stride, bf16_t* out16) {
     if (out16) {
         bf16x8_t* o = reinterpret_cast<bf16x8_t*>(out16 + (long)r * T::QK_DIM);
         o[L] = to_bf16x8(v.a0, v.a1);
         o[32 + L] = to_bf16x8(v.b0, v.b1);
         if (tail_lane<T>(L)) o[64 + L] = to_bf16x8(v.t0, v.t1);
     } else {
-        reduce_part_put<T>(d, L, v);
+        reduce_part_put<T>(reinterpret_cast<fp32x4_t*>(dkv + (long)r * dkv_stride), L, v);
     }
 }
 // merge-path x of diagonal d (0 <= d <= R + N): the rows whose end item comes before d (32-ary
@@ -224,8 +222,8 @@ __device__ __forceinline__ void merge_path_point(const int* row_ptr, int R, int 
 // CTA.
 template<class T, bool F32>
 __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
-    const void* partial, const int* row_ptr, float* dkv, int dkv_stride, bf16_t* out16,
-    int accumulate, int R, fp32x4_t* piece, int* meta) {
+    const void* partial, const int* row_ptr, float* dkv, int dkv_stride, bf16_t* out16, int R,
+    fp32x4_t* piece, int* meta) {
     constexpr int NE = T::QK_DIM / 4;
     __shared__ fp32x4_t stage[REDUCE_STAGE_ROWS][NE];
     __shared__ fp32x4_t wp[REDUCE_WAVES][2][NE];
@@ -267,10 +265,8 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
             reduce_row_sum_f32<T>(reinterpret_cast<const fp32x4_t*>(partial), e0, e1, L, v);
         else reduce_row_sum<T>(reinterpret_cast<const bf16x8_t*>(partial), e0, e1, L, v);
     };
-    // adding to fp32 rows (no bf16 out), a row without partial rows keeps its value
     auto store = [&](int r, const row_part& v) {
-        if (!(accumulate && !out16 && row_ptr[r] == row_ptr[r + 1]))
-            reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16, accumulate);
+        reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16);
     };
     // a row that begins and ends in this CTA
     auto complete = [&](int r, const row_part& v) {
@@ -339,7 +335,7 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
 template<class T>
 __global__ __launch_bounds__(128) void dkv_reduce_fix_kernel(const int* meta, const fp32x4_t* piece,
                                                              int ncta, float* dkv, int dkv_stride,
-                                                             bf16_t* out16, int accumulate) {
+                                                             bf16_t* out16) {
     constexpr int NE = T::QK_DIM / 4;
     const int c = opus::block_id_x() * 4 +
                   __builtin_amdgcn_readfirstlane(opus::thread_id_x() / WAVE),
@@ -353,7 +349,30 @@ __global__ __launch_bounds__(128) void dkv_reduce_fix_kernel(const int* meta, co
         reduce_part_add<T>(piece + (long)(2 * u) * NE, L, v);
         if (meta[2 * u + 1] == 2) break;
     }
-    reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16, accumulate);
+    reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16);
+}
+// Adding a chunk to fp32 dKV: dkv_reduce_kernel / dkv_reduce_fix_kernel store the chunk's row sums
+// to `sums`, then this pass adds them, d + s, into dkv or to bf16 out16; without out16 a row
+// without partial rows keeps its value.  (Adding in place, each wave read its rows' fp32 values
+// as it stored them: a chunk took a fifth longer.)
+template<class T>
+__global__ __launch_bounds__(256) void dkv_reduce_add_kernel(const float* sums, const int* row_ptr,
+                                                             int R, float* dkv, int dkv_stride,
+                                                             bf16_t* out16) {
+    constexpr int C = T::QK_DIM / 8;   // 8-float pieces of a row
+    const long i = (long)opus::block_id_x() * 256 + opus::thread_id_x();
+    if (i >= (long)R * C) return;
+    const int r = (int)(i / C), k = (int)(i % C);
+    if (!out16 && row_ptr[r] == row_ptr[r + 1]) return;
+    const fp32x4_t* p = reinterpret_cast<const fp32x4_t*>(sums + (long)r * T::QK_DIM) + 2 * k;
+    fp32x4_t* d = reinterpret_cast<fp32x4_t*>(dkv + (long)r * dkv_stride) + 2 * k;
+    const fp32x4_t x = p[0] + d[0], y = p[1] + d[1];
+    if (out16) {
+        reinterpret_cast<bf16x8_t*>(out16 + (long)r * T::QK_DIM)[k] = to_bf16x8(x, y);
+    } else {
+        d[0] = x;
+        d[1] = y;
+    }
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250

@@ -124,16 +124,25 @@ int dkv_reduce_launch(const void* partial, const int* row_ptr, float* dkv, int d
     const int ncta = (int)reduce_ctas(n_entries, num_kv);
     fp32x4_t* piece = reinterpret_cast<fp32x4_t*>(ws);
     int* meta = reinterpret_cast<int*>(ws + 2L * ncta * T::QK_DIM);
+    // with accumulate the chunk's row sums go to the ws rows past the pieces and meta, and
+    // dkv_reduce_add_kernel adds them
+    float* sums = ws + (2L * ncta + (2L * ncta + T::QK_DIM - 1) / T::QK_DIM) * T::QK_DIM;
+    float* out = accumulate ? sums : dkv;
+    const int out_stride = accumulate ? T::QK_DIM : dkv_stride;
+    bf16_t* out16 = accumulate ? nullptr : dkv_bf16;
     const dim3 block(g1250::WAVE * g1250::REDUCE_WAVES);
     if (partial_f32)
         hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, true>), dim3(ncta), block, 0, s, partial,
-                           row_ptr, dkv, dkv_stride, dkv_bf16, accumulate, num_kv, piece, meta);
+                           row_ptr, out, out_stride, out16, num_kv, piece, meta);
     else
         hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, false>), dim3(ncta), block, 0, s, partial,
-                           row_ptr, dkv, dkv_stride, dkv_bf16, accumulate, num_kv, piece, meta);
+                           row_ptr, out, out_stride, out16, num_kv, piece, meta);
     hipLaunchKernelGGL((g1250::dkv_reduce_fix_kernel<T>), dim3((ncta + 3) / 4), dim3(128), 0, s,
-                       (const int*)meta, (const fp32x4_t*)piece, ncta, dkv, dkv_stride, dkv_bf16,
-                       accumulate);
+                       (const int*)meta, (const fp32x4_t*)piece, ncta, out, out_stride, out16);
+    if (accumulate)
+        hipLaunchKernelGGL((g1250::dkv_reduce_add_kernel<T>),
+                           dim3((num_kv * (T::QK_DIM / 8) + 255) / 256), dim3(256), 0, s,
+                           (const float*)sums, row_ptr, num_kv, dkv, dkv_stride, dkv_bf16);
     return (int)hipGetLastError();
 }
 
@@ -340,7 +349,7 @@ int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t d
 int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim) {
     if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
     const int64_t ncta = reduce_ctas(n_entries, num_kv);
-    return 2 * ncta + (2 * ncta + qk_dim - 1) / qk_dim;
+    return 2 * ncta + (2 * ncta + qk_dim - 1) / qk_dim + num_kv;   // pieces, meta, the row sums
 }
 
 int sparse_mla_bwd_dkv_reduce(int64_t partial, int64_t row_ptr, int64_t dkv, int64_t dkv_bf16,
