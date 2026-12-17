@@ -1878,6 +1878,17 @@ namespace py = pybind11;
           py::arg("kernarg_bytes"),                 \
           py::arg("grid"),                          \
           py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_k1_lists",                \
+          &sparse_mla_bwd_k1_lists,                 \
+          py::arg("idx"),                           \
+          py::arg("umask"),                         \
+          py::arg("n"),                             \
+          py::arg("width"),                         \
+          py::arg("num_kv"),                        \
+          py::arg("rows"),                          \
+          py::arg("lens"),                          \
+          py::arg("meta"),                          \
+          py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_partial_v2",          \
           &sparse_mla_bwd_dkv_partial_v2,           \
           py::arg("q"),                             \

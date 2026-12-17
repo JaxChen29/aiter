@@ -300,6 +300,19 @@ def _make_ops(module):
         co: str, symbol: str, kernarg: int, kernarg_bytes: int, grid: int, stream: int
     ) -> int: ...
 
+    @op("sparse_mla_bwd_k1_lists")
+    def k1_lists(
+        idx: int,
+        umask: int,
+        n: int,
+        width: int,
+        num_kv: int,
+        rows: int,
+        lens: int,
+        meta: int,
+        stream: int,
+    ) -> int: ...
+
     @op("sparse_mla_bwd_dkv_partial_v2")
     def dkv_partial_v2(
         q: int,
@@ -382,6 +395,7 @@ def _make_ops(module):
         "dkv_partial_seg": dkv_partial_seg,
         "dkv_partial_rf": dkv_partial_rf,
         "asm_launch": asm_launch,
+        "k1_lists": k1_lists,
         "dkv_partial_v2": dkv_partial_v2,
         "pair_prepass": pair_prepass,
         "csr_ws_bytes": csr_ws_bytes,
@@ -805,8 +819,8 @@ def _pair_plan(T, H, topk, num_kv, num_chunks):
 
 
 def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
-    """The asm kernel 1's inputs: its lists in the pre-pass format (a used entry is row | token
-    bits << 24, an unused one its list's first row with no bit), their lengths, delta =
+    """The asm kernel 1's inputs: its lists in the pre-pass format (k1_lists: a used entry is row |
+    token bits << 24, an unused one its list's first row with no bit), their lengths, delta =
     rowsum(o * do) (ODO-512) and the M96 kernel 1's tile meta (the item's two lists share every
     entry: 32-row tiles of list a, shared, list b's first, list b). Tokens keep their top-k order:
     every slot is walked, the unused ones masked (sorting cost more than it saved). Returns the
@@ -836,17 +850,14 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
         q, o, do = (t.view(2 * n, g * t.shape[1], t.shape[2]) for t in (q, o, do))
         lse, idx = lse.view(2 * n, -1), uni
     else:
-        if items:
-            umask, ulen = items[:2]
-            valid, bits, lens = idx >= 0, umask.int() << 24, ulen
-        else:
-            valid = (idx >= 0) & (idx < num_kv)
-            idx, bits = torch.where(valid, idx, -1), 1 << 24
-            lens = torch.full(
-                idx.shape[:1], idx.shape[1], dtype=torch.int32, device=q.device
-            )
-        rows = torch.where(valid, idx | bits, idx[:, :1].clamp_min(0))
-        meta = ((lens + 63) // 64 * 2)[:, None].expand(-1, 4).contiguous()
+        n = idx.shape[0]
+        umask, lens = items[:2] if items else (None, idx.new_empty(n))
+        rows, meta = torch.empty_like(idx), idx.new_empty((n, 4))
+        mask = 0 if umask is None else umask.data_ptr()
+        args = (idx.data_ptr(), mask, n, idx.shape[1], num_kv, rows.data_ptr())
+        _check(
+            ops.k1_lists(*args, lens.data_ptr(), meta.data_ptr(), stream), "k1_lists"
+        )
     delta = torch.empty(lse.shape, dtype=torch.float32, device=q.device)
     n = delta.numel()
     args = (o.data_ptr(), do.data_ptr(), delta.data_ptr(), n)

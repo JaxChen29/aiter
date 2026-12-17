@@ -187,6 +187,36 @@ hipFunction_t asm_kernel(const char* co, const char* symbol) {
     if (hipModuleGetFunction(&f, m, symbol) != hipSuccess) return nullptr;
     return fns[key] = f;
 }
+
+// The asm kernel 1's lists in the pre-pass format from the run's lists idx [n, len] (top-k, or
+// union lists with umask): an entry is row | bits << 24 for a row in [0, num_kv) (bits: umask's,
+// 1 for a token), else the list's first row (0 if that one is unused); meta = 2 ceil(lens / 64) in
+// all four fields (the M96 kernel 1's tile meta); tokens (no umask) get lens = len. One workgroup
+// a list, 4 entries a thread at a time.
+__global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ idx,
+                                                       const uint8_t* __restrict__ umask, int n,
+                                                       int len, int num_kv, int* __restrict__ rows,
+                                                       int* __restrict__ lens,
+                                                       int4* __restrict__ meta) {
+    const int i = blockIdx.x;
+    if (i >= n) return;
+    const long base = (long)i * len;
+    const int first = idx[base], pad = (unsigned)first < (unsigned)num_kv ? first : 0;
+    auto entry = [&](int r, unsigned bits) {
+        return (unsigned)r < (unsigned)num_kv ? (int)((unsigned)r | bits << 24) : pad;
+    };
+    for (int j = 4 * (int)threadIdx.x; j < len; j += 4 * 256) {
+        const int4 r = *reinterpret_cast<const int4*>(idx + base + j);
+        const uchar4 b = umask ? *reinterpret_cast<const uchar4*>(umask + base + j)
+                               : make_uchar4(1, 1, 1, 1);
+        *reinterpret_cast<int4*>(rows + base + j) =
+            make_int4(entry(r.x, b.x), entry(r.y, b.y), entry(r.z, b.z), entry(r.w, b.w));
+    }
+    if (threadIdx.x) return;
+    const int l = umask ? lens[i] : len, t = (l + 63) / 64 * 2;
+    if (!umask) lens[i] = len;
+    meta[i] = make_int4(t, t, t, t);
+}
 }   // namespace
 
 extern "C" {
@@ -415,6 +445,16 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
     else
         hipLaunchKernelGGL((g1250::dkv_partial_kernel<d576_t, 96, 2, false, 64>),
                            dim3(num_tokens), dim3(128), 0, s, kargs, seg);
+    return (int)hipGetLastError();
+}
+
+int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int num_kv, int64_t rows,
+                            int64_t lens, int64_t meta, int64_t stream) {
+    if (n < 1 || width < 4 || width % 4 || num_kv < 1 || (idx | rows | meta) % 16 || umask % 4)
+        return SPARSE_MLA_BWD_ERR_ARGS;
+    hipLaunchKernelGGL(k1_lists_kernel, dim3(n), dim3(256), 0, ptr_of<ihipStream_t>(stream),
+                       ptr_of<const int>(idx), ptr_of<const uint8_t>(umask), n, width, num_kv,
+                       ptr_of<int>(rows), ptr_of<int>(lens), ptr_of<int4>(meta));
     return (int)hipGetLastError();
 }
 
