@@ -33,9 +33,8 @@ it; a second call must give bitwise the same results.
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
   chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
-              tokens (65280), on the pair path (AITER_OPUS_V2=1) the union entries (twice
-              that), the CSR tokens and 4 GiB of kernel 1's records and q rows; explicit counts
-              give near-equal chunks
+              tokens (65280), on the pair path (AITER_OPUS_V2=1) the CSR tokens and 4 GiB of
+              kernel 1's records and q rows; explicit counts give near-equal chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
 Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 and gfx1250.
@@ -544,8 +543,8 @@ def check_chunks():
     pairs = {
         (8704, 2048): 1,
         (8704, 4096): 2,
-        (8704, 6144): 4,
-        (6554, 4096): 2,
+        (8704, 6144): 2,
+        (6554, 4096): 1,
         (400000, 64): 7,
         (2, 64): 1,
     }
