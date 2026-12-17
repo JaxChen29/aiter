@@ -2,7 +2,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 //
 // Sparse MLA training backward on gfx1250 (MI450, bf16): the host entry points of
-// sparse_mla_bwd.h and the kernels, all built stock into the JIT module (there is no code object).
+// sparse_mla_bwd.h and the kernels, all built stock into the JIT module but the asm kernel 1 (code
+// objects, sparse_mla_bwd_asm_launch).
 // The pipeline, the launch shapes and the workspaces are those of gfx950 (sparse_mla_bwd.cu); the
 // P / dS records hold 8 keys instead of 4 (sparse_mla_bwd_gfx1250_common.cuh).  The transposition
 // CSR has gfx1250 kernels (sparse_mla_bwd_gfx1250_csr.cuh); the sort fallback and d_sink kernels
@@ -10,7 +11,10 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <rocprim/rocprim.hpp>
+#include <string>
 
 #include "sparse_mla_bwd.h"
 #include "sparse_mla_bwd_gfx1250_csr.cuh"
@@ -167,11 +171,26 @@ void csr_parts(int num_tokens, int& tokens_per_part, int& num_parts) {
     tokens_per_part = (num_tokens + 255) / 256;
     num_parts = (num_tokens + tokens_per_part - 1) / tokens_per_part;
 }
+
+// The code object's kernel, loaded once per (path, symbol).
+hipFunction_t asm_kernel(const char* co, const char* symbol) {
+    static std::mutex mu;
+    static std::map<std::string, hipFunction_t> fns;
+    const std::lock_guard<std::mutex> lock(mu);
+    const std::string key = std::string(co) + ':' + symbol;
+    auto it = fns.find(key);
+    if (it != fns.end()) return it->second;
+    hipModule_t m;
+    hipFunction_t f;
+    if (hipModuleLoad(&m, co) != hipSuccess) return nullptr;
+    if (hipModuleGetFunction(&f, m, symbol) != hipSuccess) return nullptr;
+    return fns[key] = f;
+}
 }   // namespace
 
 extern "C" {
 
-// gfx1250 builds every kernel into the module: there is no code object to load.
+// gfx1250 has no register-pinned code object to load (the asm kernel 1 loads at its first launch).
 int sparse_mla_bwd_load_co(const char*) { return 0; }
 int sparse_mla_bwd_co_loaded() { return 1; }
 
@@ -359,6 +378,56 @@ int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t d
                            : dkv_partial_launch<d576_t, false>(kargs, seg, s);
     return partial_f32 ? dkv_partial_launch<d512_t, true>(kargs, seg, s)
                        : dkv_partial_launch<d512_t, false>(kargs, seg, s);
+}
+
+// dkv_partial_seg on the records of the asm kernel 1 (RF), Q/K 576: lists of list_heads record
+// heads, one of 64 up to 64 heads, two for 65..96 heads (the M96 kernel 1: 48 + 48, or 64 + 32).
+int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                  int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                                  int topk, int q_token_stride, int q_head_stride,
+                                  int do_token_stride, int do_head_stride, int seg,
+                                  int list_heads, int64_t stream) {
+    if (num_heads < 1 || num_heads > 96) return SPARSE_MLA_BWD_ERR_HEADS;
+    if (list_heads != 64 && (list_heads != 48 || num_heads <= 64)) return SPARSE_MLA_BWD_ERR_ARGS;
+    if (seg < 1) return SPARSE_MLA_BWD_ERR_ARGS;
+    const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
+                                                 ptr_of<const bf16_t>(dout),
+                                                 ptr_of<const bf16_t>(p),
+                                                 ptr_of<const bf16_t>(ds),
+                                                 ptr_of<const int>(dest),
+                                                 ptr_of<void>(partial),
+                                                 ptr_of<void>(trash),
+                                                 num_tokens,
+                                                 num_heads,
+                                                 topk,
+                                                 q_token_stride,
+                                                 q_head_stride,
+                                                 do_token_stride,
+                                                 do_head_stride};
+    const hipStream_t s = ptr_of<ihipStream_t>(stream);
+    if (num_heads <= 64)
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<d576_t, 64, 2, false, 64>),
+                           dim3(num_tokens), dim3(128), 0, s, kargs, seg);
+    else if (list_heads == 48)
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<d576_t, 96, 2, false, 48>),
+                           dim3(num_tokens), dim3(128), 0, s, kargs, seg);
+    else
+        hipLaunchKernelGGL((g1250::dkv_partial_kernel<d576_t, 96, 2, false, 64>),
+                           dim3(num_tokens), dim3(128), 0, s, kargs, seg);
+    return (int)hipGetLastError();
+}
+
+// One launch of kernel `symbol` of code object `co` (loaded once): grid x 128 threads, kernarg
+// the `kernarg_bytes` bytes at host address kernarg (copied by the launch).
+int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernarg,
+                              int kernarg_bytes, int grid, int64_t stream) {
+    const hipFunction_t f = asm_kernel(co, symbol);
+    if (!f) return SPARSE_MLA_BWD_ERR_NO_CO;
+    size_t bytes = kernarg_bytes;
+    void* config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, ptr_of<void>(kernarg),
+                      HIP_LAUNCH_PARAM_BUFFER_SIZE, &bytes, HIP_LAUNCH_PARAM_END};
+    return (int)hipModuleLaunchKernel(f, grid, 1, 1, 128, 1, 1, 0, ptr_of<ihipStream_t>(stream),
+                                      nullptr, config);
 }
 
 int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim) {

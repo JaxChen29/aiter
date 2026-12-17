@@ -1851,6 +1851,33 @@ namespace py = pybind11;
           py::arg("do_head_stride"),                \
           py::arg("seg"),                           \
           py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_dkv_partial_rf",          \
+          &sparse_mla_bwd_dkv_partial_rf,           \
+          py::arg("q"),                             \
+          py::arg("dout"),                          \
+          py::arg("p"),                             \
+          py::arg("ds"),                            \
+          py::arg("dest"),                          \
+          py::arg("partial"),                       \
+          py::arg("trash"),                         \
+          py::arg("num_tokens"),                    \
+          py::arg("num_heads"),                     \
+          py::arg("topk"),                          \
+          py::arg("q_token_stride"),                \
+          py::arg("q_head_stride"),                 \
+          py::arg("do_token_stride"),               \
+          py::arg("do_head_stride"),                \
+          py::arg("seg"),                           \
+          py::arg("list_heads"),                    \
+          py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_asm_launch",              \
+          &sparse_mla_bwd_asm_launch,               \
+          py::arg("co"),                            \
+          py::arg("symbol"),                        \
+          py::arg("kernarg"),                       \
+          py::arg("kernarg_bytes"),                 \
+          py::arg("grid"),                          \
+          py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_reduce_ws_rows",      \
           &sparse_mla_bwd_dkv_reduce_ws_rows,       \
           py::arg("n_entries"),                     \

@@ -66,6 +66,19 @@ int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t d
                                    int q_head_stride, int do_token_stride, int do_head_stride,
                                    int seg, int64_t stream);
 
+// gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS): dkv_partial_rf is dkv_partial_seg (Q/K 576,
+// <= 96 heads) on the records of the asm kernel 1 (its C layout, lists of list_heads: one of 64, or
+// above 64 heads the M96 kernel 1's two, 48 + 48 or 64 + 32); asm_launch runs kernel `symbol` of
+// code object `co` (loaded once) on grid workgroups of 128 threads with the kernarg_bytes of kernel
+// arguments at host address kernarg.
+int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                  int64_t partial, int64_t trash, int num_tokens, int num_heads,
+                                  int topk, int q_token_stride, int q_head_stride,
+                                  int do_token_stride, int do_head_stride, int seg,
+                                  int list_heads, int64_t stream);
+int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernarg,
+                              int kernarg_bytes, int grid, int64_t stream);
+
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
 // 1].  The transposition (num_kv <= 81600, tokens <= 65280) needs csr_ws_bytes of workspace; the
 // radix-sort fallback needs keys / inv [n] int32 and csr_temp_bytes of temporary storage.

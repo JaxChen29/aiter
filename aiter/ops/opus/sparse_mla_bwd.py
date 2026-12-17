@@ -41,12 +41,15 @@ dkv_partial for up to 64 heads are in the JIT module. Both hold the kernels of Q
 bitwise the same from run to run.
 
 On gfx1250 every kernel is in its own JIT module (``sparse_mla_bwd_gfx1250.cu``, wave32 WMMA, no code
-object), with the same pipeline and workspaces.
+object), with the same pipeline and workspaces. With ``AITER_OPUS_ASM_K1=1``, the asm kernel 1 of
+``hsa/gfx1250/sparse_mla_bwd`` runs in place of dq (``K1_ASM``).
 """
 
+import ctypes
 import functools
 import itertools
 import os
+import struct
 from types import SimpleNamespace
 
 import torch
@@ -81,6 +84,28 @@ KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
     2**30
 )  # elements: a token's heads of q / o / do within 32-bit buffer offsets
+# The asm kernel 1 (gfx1250, Q/K 576, bf16 partial rows; AITER_OPUS_ASM_K1=1) in place of dq: H ->
+# (code object in hsa/gfx1250/sparse_mla_bwd/, tokens per item). Its items are union items of g
+# tokens (tokens at g = 1) on lists in the pre-pass format: 64 rows (60 at H = 12), whose P / dS
+# records it writes in its C layout (64 record heads), or 96 rows (the M96 kernel 1: two lists of
+# 48 rows, records a list); dkv_partial_rf reads them.
+K1_ASM = {
+    64: ("opus_k1_single", 1),
+    32: ("opus_k1_g2", 2),
+    16: ("opus_k1_g4", 4),
+    8: ("opus_k1_g8", 8),
+    12: ("opus_k1_h12", 5),
+    96: ("opus_k1_m96", 1),
+    48: ("opus_k1_m96_g2", 2),
+    24: ("opus_k1_m96_g4", 4),
+}
+# kernel arguments (16-byte slots): dq, P, q, kv, do, lse, delta, rows, lens; n_rows, n_items;
+# num_kv; softmax_scale, q_rows, n_wg; dS records. M96: softmax_scale, the lists' record stride
+# (in q_rows), the items' tile meta; dS records; n_wg
+_K1_ARGS = "<" + "Q8x" * 9 + "II8xI12xfII4xQ8x"
+_K1_ARGS_M96 = "<" + "Q8x" * 9 + "II8xI12xfIQQ8xI12x"
+_ODO = "sparse_mla_bwd_odo512"  # delta = rowsum(o * do): o, do, delta, rows
+_ODO_ARGS = "<Q8xQ8xQ8xI12x"
 
 
 # == JIT stubs: signatures must match SPARSE_MLA_BWD_PYBIND (csrc/include/rocm_ops.hpp) exactly ==================
@@ -249,6 +274,32 @@ def _make_ops(module):
         stream: int,
     ) -> int: ...
 
+    @op("sparse_mla_bwd_dkv_partial_rf")
+    def dkv_partial_rf(
+        q: int,
+        dout: int,
+        p: int,
+        ds: int,
+        dest: int,
+        partial: int,
+        trash: int,
+        num_tokens: int,
+        num_heads: int,
+        topk: int,
+        q_token_stride: int,
+        q_head_stride: int,
+        do_token_stride: int,
+        do_head_stride: int,
+        seg: int,
+        list_heads: int,
+        stream: int,
+    ) -> int: ...
+
+    @op("sparse_mla_bwd_asm_launch")
+    def asm_launch(
+        co: str, symbol: str, kernarg: int, kernarg_bytes: int, grid: int, stream: int
+    ) -> int: ...
+
     @op("sparse_mla_bwd_dkv_reduce_ws_rows")
     def dkv_reduce_ws_rows(n_entries: int, num_kv: int, qk_dim: int) -> int: ...
 
@@ -293,6 +344,8 @@ def _make_ops(module):
         "union": union,
         "dq_union": dq_union,
         "dkv_partial_seg": dkv_partial_seg,
+        "dkv_partial_rf": dkv_partial_rf,
+        "asm_launch": asm_launch,
         "csr_ws_bytes": csr_ws_bytes,
         "csr_temp_bytes": csr_temp_bytes,
         "csr_transpose": csr_transpose,
@@ -338,6 +391,23 @@ def _ops():
 def _check(rc, what):
     if rc != 0:
         raise RuntimeError(f"{_NAME}: {what} failed ({rc})")
+
+
+@functools.cache
+def _n_wg(device):
+    """The persistent asm kernel 1's workgroups: one a CU, a multiple of the 8 XCDs."""
+    return torch.cuda.get_device_properties(device).multi_processor_count // 8 * 8
+
+
+def _asm_launch(ops, co, symbol, fmt, args, grid, stream):
+    """Kernel ``symbol`` of hsa/gfx1250/sparse_mla_bwd/<co>.co on grid workgroups of 128
+    threads, its kernel arguments ``struct.pack(fmt, *args)``."""
+    kernarg = struct.pack(fmt, *args)
+    buf = ctypes.create_string_buffer(kernarg, len(kernarg))
+    path = os.path.join(AITER_ASM_DIR, "gfx1250", "sparse_mla_bwd", co + ".co")
+    return ops.asm_launch(
+        path, symbol, ctypes.addressof(buf), len(kernarg), grid, stream
+    )
 
 
 def _check_inputs(
@@ -541,12 +611,25 @@ def _chunk_bounds(T, topk, num_chunks, seg=1):
 
 
 def _alloc(
-    ops, T, H, d_qk, topk, num_kv, tc, passes, device, dkv_out, fp32_partial, sink
+    ops,
+    T,
+    H,
+    d_qk,
+    topk,
+    num_kv,
+    tc,
+    passes,
+    device,
+    dkv_out,
+    fp32_partial,
+    sink,
+    hr=None,
 ):
     """The per-call workspace: P / dS records (two chunks' with more than one: dq of a chunk writes
-    while dkv_partial of the one before reads), partial rows, csr and dkv_reduce buffers of one
-    chunk of at most ``tc`` tokens (``passes`` chunks in all)."""
-    hr = ops.record_heads(H)
+    while dkv_partial of the one before reads; hr heads, by default record_heads(H)), partial
+    rows, csr and dkv_reduce buffers of one chunk of at most ``tc`` tokens (``passes`` chunks in
+    all)."""
+    hr = hr or ops.record_heads(H)
     nrec = min(passes, 2)
     buf = {
         "dq": torch.empty((T, H, d_qk), dtype=torch.bfloat16, device=device),
@@ -593,14 +676,14 @@ def _alloc(
     return buf
 
 
-def _union_plan(H, topk, num_kv):
+def _union_plan(H, topk, num_kv, g=None):
     """Union items (gfx1250): g consecutive tokens run as one item of g H rows over the union of
     their top-k lists, so that an entry shared by neighbouring tokens gets one partial row: g =
     64 // H up to 32 heads (one dq CTA), 96 // H up to 48 (two; at 128 rows dkv_partial costs
     more than the dropped rows save), none above. The CSR and dkv_partial take an item's list as
     seg tokens of seg_len <= TOPK_MAX entries. Returns (g, seg, seg_len), or None to run
-    tokens."""
-    g = 64 // H if H <= 32 else 96 // H
+    tokens. ``g``: that many tokens an item instead."""
+    g = g or (64 // H if H <= 32 else 96 // H)
     if base_gfx_arch(get_gfx()) != "gfx1250" or g < 2 or num_kv > UNION_KV_MAX:
         return None
     # a list holds at most g * topk entries (repeats included)
@@ -608,14 +691,14 @@ def _union_plan(H, topk, num_kv):
     return g, -(-g * topk // seg_len), seg_len
 
 
-def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
+def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force=False):
     """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
     that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg
     cut down to the fewest that hold the longest list (a second host sync).
     Returns them and (umask, ulen, H, seg) for _run, or None when the lists of UNION_SAMPLE evenly
     spaced items (one host sync; all items' lists follow it) are less than a third shorter than
     their tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial
-    rows save."""
+    rows save; ``force``: union items always (the asm kernel 1)."""
     T, H, _ = q.shape
     n = -(-T // g)
     pad = n * g - T
@@ -647,7 +730,7 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
     smp = ix[:: max(n // UNION_SAMPLE, 1)].contiguous()
     m = smp.shape[0]
     union(smp, m)
-    use = 3 * int(ulen[:m].sum()) <= 2 * m * g * topk
+    use = force or 3 * int(ulen[:m].sum()) <= 2 * m * g * topk
     if use:
         if m < n:
             union(ix, n)
@@ -661,6 +744,45 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers):
         return None
     lse = items(lse, float("inf"))
     return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
+
+
+def _k1_inputs(ops, run, items, num_kv, timers):
+    """The asm kernel 1's inputs: its lists in the pre-pass format (a used entry is row | token
+    bits << 24, an unused one its list's first row with no bit), their lengths, delta =
+    rowsum(o * do) (ODO-512) and the M96 kernel 1's tile meta (the item's two lists share every
+    entry: 32-row tiles of list a, shared, list b's first, list b). Tokens keep their top-k order:
+    every slot is walked, the unused ones masked (sorting cost more than it saved). Returns the
+    run's tensors (contiguous) and (rows, lens, delta, meta).
+    """
+    q, o, do, lse, idx = (t.contiguous() for t in run)
+    e = (
+        [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        if timers is not None
+        else None
+    )
+    if e:
+        e[0].record()
+    if items:
+        umask, ulen = items[:2]
+        valid, bits, lens = idx >= 0, umask.int() << 24, ulen
+    else:
+        valid = (idx >= 0) & (idx < num_kv)
+        idx, bits = torch.where(valid, idx, -1), 1 << 24
+        lens = torch.full(
+            idx.shape[:1], idx.shape[1], dtype=torch.int32, device=q.device
+        )
+    rows = torch.where(valid, idx | bits, idx[:, :1].clamp_min(0))
+    delta = torch.empty(lse.shape, dtype=torch.float32, device=q.device)
+    n = delta.numel()
+    args = (o.data_ptr(), do.data_ptr(), delta.data_ptr(), n)
+    stream = _raw_stream(q.get_device())
+    odo = f"_ZN5aiter{len(_ODO)}{_ODO}E"
+    _check(_asm_launch(ops, _ODO, odo, _ODO_ARGS, args, -(-n // 128), stream), "odo")
+    meta = ((lens + 63) // 64 * 2)[:, None].expand(-1, 4).contiguous()
+    if e:
+        e[1].record()
+        timers.setdefault("k1_lists", []).append(tuple(e))
+    return (q, o, do, lse, idx), (rows, lens, delta, meta)
 
 
 def _run(
@@ -678,6 +800,7 @@ def _run(
     dkv_bf16,
     timers=None,
     items=None,
+    k1=None,
 ):
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
     dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
@@ -689,6 +812,8 @@ def _run(
     chunk i (dq is bound by its issue and latency, they by HBM).
 
     timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
+    k1 = (code object, rows, lens, delta, meta) from _k1_inputs: the asm kernel 1 in dq's place,
+    and dkv_partial_rf on its records.
     """
     T, H, d_qk = q.shape
     num_kv, topk = kv2.shape[0], idx.shape[1]
@@ -747,7 +872,28 @@ def _run(
             lse_st,
             lse_sh,
         )
-        if items:
+        if k1:
+            co, rows, lens, kdelta, meta = k1
+            grid = min(n, _n_wg(q.device))
+            k1_args = (buf["dq"][c0:c1].data_ptr(), p.data_ptr(), qc.data_ptr())
+            k1_args += (kv2.data_ptr(), doc.data_ptr(), lc.data_ptr())
+            k1_args += (kdelta[c0:c1].data_ptr(), rows[c0:c1].data_ptr())
+            k1_args += (lens[c0:c1].data_ptr(), topk, n, num_kv, scale)
+            if H == 96:  # M96: the lists' record stride, the meta
+                fmt = _K1_ARGS_M96
+                k1_args += (topk, meta[c0:c1].data_ptr(), ds.data_ptr(), grid)
+            else:
+                fmt = _K1_ARGS
+                k1_args += (n * H, grid, ds.data_ptr())
+            launch(
+                "dq",
+                main,
+                functools.partial(_asm_launch, ops, co, "sparse_mla_bwd_d576"),
+                fmt,
+                k1_args,
+                grid,
+            )
+        elif items:
             umask, ulen, tok_heads, _ = items
             launch(
                 "dq",
@@ -807,7 +953,12 @@ def _run(
             do_st,
             do_sh,
         )
-        if items:
+        if k1:
+            # the M96 kernel 1's lists: 48 + 48 rows of two tokens, 64 + 32 of one
+            heads = 48 if items and H == 96 else 64
+            rf_args = partial_args[:10] + partial_args[12:] + (seg, heads)
+            launch("dkv_partial", side, ops.dkv_partial_rf, *rf_args)
+        elif items:
             launch("dkv_partial", side, ops.dkv_partial_seg, *partial_args, seg)
         else:
             launch("dkv_partial", side, ops.dkv_partial, *partial_args)
@@ -891,13 +1042,30 @@ def _sparse_mla_bwd_impl(
     )
     # the tokens the kernels run: the call's, or union items
     run = (q, o, do, lse, idx, None)
-    plan = _union_plan(H, idx.shape[1], num_kv)
+    k1 = None
+    if os.environ.get("AITER_OPUS_ASM_K1") == "1" and arch == "gfx1250":
+        k1 = K1_ASM.get(H) if d_qk == 576 and not dkv_full_fp32 else None
+    plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
+    if k1 and k1[1] != (plan[0] if plan else 1):  # its code object's items
+        k1 = None
     if plan:
-        run = _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers) or run
+        run = (
+            _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers, bool(k1))
+            or run
+        )
     *run, items = run
     Tr, Hr = run[0].shape[:2]
     topk = run[4].shape[1]
     bounds = _chunk_bounds(Tr, topk, num_chunks, items[3] if items else 1)
+    tc = max(b - a for a, b in itertools.pairwise(bounds))
+    # the M96 kernel 1's records: two lists of 64 heads
+    hr = 128 if k1 and Hr == 96 else None
+    # the asm kernel 1 addresses a chunk's records and q / dq rows with 32-bit offsets
+    if k1 and max(tc * topk * 2 * (hr or 64), tc * Hr * 1152) < 2**32:
+        run, k1_in = _k1_inputs(ops, run, items, num_kv, timers)
+        k1 = (k1[0], *k1_in)
+    else:
+        k1 = None
     buf = _alloc(
         ops,
         Tr,
@@ -905,18 +1073,21 @@ def _sparse_mla_bwd_impl(
         d_qk,
         topk,
         num_kv,
-        max(b - a for a, b in itertools.pairwise(bounds)),
+        tc,
         len(bounds) - 1,
         q.device,
         dkv_out2,
         dkv_full_fp32,
         sink,
+        hr if k1 else None,
     )
     dkv_bf16 = (
         None
         if dkv_out is not None
         else torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
     )
+    if k1 and sink:
+        buf["delta"] = k1[3]
     rq, ro, rdo, rlse, ridx = run
     _run(
         ops,
@@ -933,6 +1104,7 @@ def _sparse_mla_bwd_impl(
         None if dkv_bf16 is None else dkv_bf16.view(num_kv, d_qk),
         timers,
         items,
+        k1,
     )
     dkv = dkv_out if dkv_out is not None else dkv_bf16
     d_sink = None

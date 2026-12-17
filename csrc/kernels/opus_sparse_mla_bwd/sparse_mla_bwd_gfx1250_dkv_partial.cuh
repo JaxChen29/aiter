@@ -15,7 +15,9 @@
 // column is 8 consecutive d of one key: it is staged as 16 B (32 B with F32) in an LDS half (32
 // keys, rows padded to 16 B mod 256 B), and each half is stored as whole partial rows (512 B an
 // instruction), the rows of masked slots skipped.  F32: partial rows in fp32 (the full-fp32 dKV
-// mode).
+// mode).  RF > 0: the records of the asm kernel 1 (C layout: 8 heads of one key in 16 B), lists
+// of RF heads (64; the M96 kernel 1's two lists an item at 96 heads: 48 + 48, or 64 + 32),
+// copied unchanged and read by plain 16 B loads.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 
@@ -43,11 +45,16 @@ struct dkv_partial_layout {
 // Workgroup b runs token (b % items) seg + b / items (items = num_tokens / seg), segment-major:
 // workgroups go to the XCDs round-robin, and with token order an item's segment s always went to
 // XCD s, while only an item's first segments hold slots (3 of 8 XCDs busy at 8 segments).
-template<class T, int HP, int OCC, bool F32>
+template<class T, int HP, int OCC, bool F32, int RF = 0>
 __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
     sparse_mla_bwd_dkv_partial_kargs kargs, int seg) {
+    static_assert(!RF || (HP == 64 && RF == 64) || (HP == 96 && (RF == 48 || RF == 64)),
+                  "RF records: a list of 64 heads, or two lists of 48 or 64 + 32");
     using LY = dkv_partial_layout<T, HP, F32>;
-    constexpr int NG = LY::NG, QS = LY::QS, RT = LY::RT, QP = LY::QP, DP = LY::DP, OP = LY::OP;
+    // RF: a block's records of one tensor are its lists' 8 KB blocks
+    constexpr int NLIST = RF ? (HP + RF - 1) / RF : 1;
+    constexpr int RT = RF && NLIST * 8192 > LY::RT ? NLIST * 8192 : LY::RT;
+    constexpr int NG = LY::NG, QS = LY::QS, QP = LY::QP, DP = LY::DP, OP = LY::OP;
     constexpr int OUT = LY::OUT, NQW = LY::NQW, D = T::QK_DIM;
     // output halves (also the prologue staging) | [buf][ds | p] record tiles
     __shared__ __attribute__((aligned(16))) char out_smem[LY::OUT_SMEM];
@@ -79,14 +86,19 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
 
     // ---- record tiles: block b's dS and P into LDS buffer x (chunk c = octet * HP + head);
     // block 0's copies run under the A fragments' staging ----
-    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + (long)token * topk * HP);
-    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + (long)token * topk * HP);
+    // RF: list l of segment s of item qt at ((NLIST qt + l) seg + s) topk 64 elements
+    const long rec0 =
+        RF ? ((long)NLIST * qt * seg + b / items) * topk * 64 : (long)token * topk * HP;
+    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds + rec0);
+    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p + rec0);
     const unsigned rec_lds = lds_addr(rec_smem);
+    constexpr int CPB = RF ? NLIST * 512 : 8 * HP;   // 16 B chunks of a block, one tensor
     auto copy_block = [&](int b, int x) {
-        static_for<8 * HP / 128>([&](auto kc) {
+        static_for<CPB / 128>([&](auto kc) {
             const int c = tid + 128 * decltype(kc)::value, o = c / HP, h = c % HP;
-            const unsigned l = rec_lds + x * 2 * RT + o * QS + h * 16;
-            const long go = (long)b * 64 * HP * 2 + c * 16;
+            const unsigned l = rec_lds + x * 2 * RT + (RF ? c * 16 : o * QS + h * 16);
+            const long go = RF ? (long)(c / 512) * seg * topk * 128 + (long)b * 8192 + c % 512 * 16
+                               : (long)b * 64 * HP * 2 + c * 16;
             async_copy16<0, 1>(g_rds + go, l);
             async_copy16<0, 1>(g_rp + go, l + RT);
         });
@@ -146,6 +158,21 @@ __global__ __launch_bounds__(128, OCC) void dkv_partial_kernel(
         bf16x16_t ds[NG], p[NG];
     };
     auto load_b = [&](int x, int kt, b_ops& bo) {
+        if constexpr (RF) {
+            // key k, head h of a list's block at 4096 (k / 32) + 1024 (h / 16) + 512 (h / 8 % 2) +
+            // 256 (k / 16 % 2) + 16 (k % 16) + 2 (h % 8), list h / RF at 8192 (h / RF): lane l
+            // reads key 16 kt + l % 16, heads 32 gr + 8 g .. (+ 16)
+            const OPUS_LDS_ADDR char* rb =
+                s_rec + x * 2 * RT + 4096 * (kt / 2) + 256 * (kt % 2) + 512 * g + 16 * lm;
+            static_for<NG>([&](auto gc) {
+                constexpr int gr = decltype(gc)::value, h0 = 32 * gr, h1 = h0 + 16;
+                constexpr int o0 = h0 / RF * 8192 + h0 % RF / 16 * 1024;
+                constexpr int o1 = h1 / RF * 8192 + h1 % RF / 16 * 1024;
+                bo.ds[gr] = join(lds_load16(rb + o0), lds_load16(rb + o1));
+                bo.p[gr] = join(lds_load16(rb + o0 + RT), lds_load16(rb + o1 + RT));
+            });
+            return;
+        }
         const OPUS_LDS_ADDR char* rb = b_lane + x * 2 * RT + 2 * kt * QS;
         static_for<NG>([&](auto gc) {
             constexpr int gr = decltype(gc)::value;
