@@ -1215,7 +1215,8 @@ def _sparse_mla_bwd_impl(
     if os.environ.get("AITER_OPUS_ASM_K1") != "0" and arch == "gfx1250":
         k1 = K1_ASM.get(H) if d_qk == 576 and not dkv_full_fp32 else None
     # AITER_OPUS_V2: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32 from the tokens'
-    # top-k, H 8 / 12 from the union items' lists) or on the M96 kernel 1's items (H 96 / 48 / 24)
+    # top-k, H 16 / 8 / 12 from the union items' lists) or on the M96 kernel 1's items
+    # (H 96 / 48 / 24)
     v2_on = os.environ.get("AITER_OPUS_V2") != "0"
     grid = _n_wg(q.device) if k1 else 1  # the asm kernel 1's persistent workgroups
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks, grid)
@@ -1231,7 +1232,7 @@ def _sparse_mla_bwd_impl(
     *run, items = run
     Tr, Hr = run[4].shape[0], run[0].shape[1]  # tokens or union items, their q rows
     topk = run[4].shape[1]
-    if k1 and v2_on and items and H in (8, 12):  # lists of Hr // H tokens
+    if k1 and v2_on and items and H in (16, 8, 12):  # lists of Hr // H tokens
         pair = _pairs(Tr, topk, num_chunks, grid)
         pair = pair and ((Hr // H, topk, pair[0]), *pair[1:])
     # a short last union item: read up to its tokens' rows on the pair path at H 12, whose kernels
@@ -1395,8 +1396,8 @@ def sparse_mla_bwd(
             ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes, Hp = H rounded up to 16
             (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead of ``2 * D_qk`` for
             ``dkv_full_fp32``: at the default bound 10.6 GiB for D_qk 576 at H 32, 13.8 GiB at
-            H 128. Unless AITER_OPUS_V2=0, pairs of the asm kernel 1's lists (H 64, 32, 12
-            and 8) take the fewest chunks whose P / dS records and q rows stay within 4 GiB each
+            H 128. Unless AITER_OPUS_V2=0, pairs of the asm kernel 1's lists (H 64, 32, 16,
+            12 and 8) take the fewest chunks whose P / dS records and q rows stay within 4 GiB each
             (kernel 1's 32-bit offsets): their workspace can reach about 52 GiB, 41.5 GiB at H 8
             with 69632 tokens. On the asm kernel 1's path the bounds move to multiples of its
             persistent grid (a workgroup a CU) where every chunk keeps one and the limits

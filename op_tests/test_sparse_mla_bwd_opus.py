@@ -203,9 +203,9 @@ GRAD_CASES = {
     "chunks": Case(T=150, H=64, topk=256, npool=100, num_chunks=4),
     "topk-tail": Case(T=64, H=32, topk=100),
     "mostly-masked": Case(T=64, H=96, topk=512, npool=512, invalid=0.95),
-    # union items at H 16, and at H 8 / 12 even item counts with a short last item, so that
-    # the pair path (AITER_OPUS_V2) pairs them, also in the last of 3 chunks
-    "glm53-tp4": Case(T=128, H=16, topk=128),
+    # union items at H 16 / 8 / 12: even item counts with a short last item, so that the pair
+    # path (AITER_OPUS_V2) pairs them, also in the last of 3 chunks
+    "glm53-tp4": Case(T=126, H=16, topk=128),
     "glm53-tp8": Case(T=124, H=8, topk=256, npool=128),
     "k31-tp8-pairs": Case(T=68, H=12, topk=128),
     "k31-tp8-chunks": Case(T=98, H=12, topk=128, num_chunks=3),
