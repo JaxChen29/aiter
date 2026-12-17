@@ -87,7 +87,8 @@ int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int nu
                             int64_t lens, int64_t meta, int64_t stream);
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS), with AITER_OPUS_V2=1: dkv_partial_v2 is the
 // dkv_partial of pairs of the asm kernel 1's lists over their unions in the group layout (meta
-// (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh), and pair_prepass
+// (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh; mode 1 / 2: the M96
+// kernel 1's items, sparse_mla_bwd_gfx1250_dkv_partial96_v2.cuh), and pair_prepass
 // builds them (sparse_mla_bwd_gfx1250_pair.cu): pairs of items of item_tokens (1 or 2) tokens of
 // topk [num_tokens, topk_k <= 2048] (row stride topk_stride; num_tokens a multiple of 2
 // item_tokens) as rows1 [2 pairs, list_stride + 64] (list_stride = item_tokens topk_k rounded up
@@ -96,7 +97,7 @@ int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int nu
 // is masked.
 int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
                                   int64_t partial, int64_t trash, int num_tokens, int topk, int seg,
-                                  int64_t meta, int topk_tok, int q_rows, int b_row,
+                                  int64_t meta, int topk_tok, int q_rows, int b_row, int mode,
                                   int64_t stream);
 int sparse_mla_bwd_pair_prepass(int64_t topk, int num_tokens, int topk_k, int topk_stride,
                                 int num_kv, int item_tokens, int64_t rows1, int64_t lens1,

@@ -329,6 +329,7 @@ def _make_ops(module):
         topk_tok: int,
         q_rows: int,
         b_row: int,
+        mode: int,
         stream: int,
     ) -> int: ...
 
@@ -885,7 +886,7 @@ def _run(
     timers=None,
     items=None,
     k1=None,
-    pair_seg=0,
+    v2=None,
 ):
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
     dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
@@ -898,14 +899,16 @@ def _run(
 
     timers: optional dict stage -> [(start, end)], stages "dq", "csr", "dkv_partial", "dkv_reduce".
     k1 = (code object, rows, lens, delta, meta) from _k1_inputs: the asm kernel 1 in dq's place,
-    and dkv_partial_rf on its records. pair_seg: the tensors are kernel 1's lists, idx and meta
-    their pairs' unions and (a_blk, 0, b0, b_blk) (_k1_inputs' pair), chunks are of whole pairs,
-    and the CSR and dkv_partial_v2 take a pair's union as pair_seg tokens.
+    and dkv_partial_rf on its records. v2 = (meta, seg, per, q_rows, b_row, mode): dkv_partial_v2
+    in its place on units of per items (q_rows rows, list b's from b_row), the CSR and it taking a
+    unit's list as seg tokens, its (a_blk, 0, b0, b_blk) at meta: mode 0 on pairs of kernel 1's
+    lists (_k1_inputs' pair: idx the pairs' unions, chunks of whole pairs), 1 / 2 on the M96 kernel
+    1's items (tokens / union items).
     """
     T, H, d_qk = q.shape
     num_kv, topk = kv2.shape[0], idx.shape[1]
-    # seg: CSR tokens an item of the run (a list, or with pair_seg a pair of them: per lists)
-    seg, per = (pair_seg, 2) if pair_seg else (items[3] if items else 1, 1)
+    # seg: CSR tokens an item of the run, or with v2 a unit of per items
+    seg, per = v2[1:3] if v2 else (items[3] if items else 1, 1)
     main = torch.cuda.current_stream(q.device)
     side = _side_stream(q.device) if len(bounds) > 2 else main
     fp32_partial = int(buf["partial"].dtype == torch.float32)
@@ -1042,9 +1045,9 @@ def _run(
             do_st,
             do_sh,
         )
-        if pair_seg:  # q rows: a pair's two lists of H, list b's from row H
+        if v2:
             v2_args = partial_args[:7] + (nc * seg, topk // seg, seg)
-            v2_args += (meta[c0 // 2 :].data_ptr(), rows.shape[1], 2 * H, H)
+            v2_args += (v2[0][c0 // per :].data_ptr(), rows.shape[1], *v2[3:])
             launch("dkv_partial", side, ops.dkv_partial_v2, *v2_args)
         elif k1:
             # the M96 kernel 1's lists: 48 + 48 rows of two tokens, 64 + 32 of one
@@ -1138,7 +1141,8 @@ def _sparse_mla_bwd_impl(
     k1 = None
     if os.environ.get("AITER_OPUS_ASM_K1") == "1" and arch == "gfx1250":
         k1 = K1_ASM.get(H) if d_qk == 576 and not dkv_full_fp32 else None
-    # AITER_OPUS_V2=1: kernel 1's lists as pairs (H 64 / 32) and dkv_partial_v2
+    # AITER_OPUS_V2=1: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32) or on the M96
+    # kernel 1's items (H 96 / 48 / 24)
     v2_on = os.environ.get("AITER_OPUS_V2") == "1"
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks)
     if pair:  # records [lists, L + 64, 64]; the CSR takes a pair's union as pseg tokens
@@ -1148,8 +1152,9 @@ def _sparse_mla_bwd_impl(
         Tr, Hr = run[0].shape[:2]
         tc = max(b - a for a, b in itertools.pairwise(bounds)) // 2 * pseg
         rec = (tc // pseg * 2, L + 64, 64)
+        # mode 0, q rows: a pair's two lists of Hr, list b's from row Hr
+        v2 = (k1[4], pseg, 2, 2 * Hr, Hr, 0)
     else:
-        pseg = 0
         plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
         if k1 and k1[1] != (plan[0] if plan else 1):  # its code object's items
             k1 = None
@@ -1172,6 +1177,12 @@ def _sparse_mla_bwd_impl(
         else:
             k1 = None
         rec = (tc, hr, topk) if k1 and hr else None
+        v2 = None
+        if k1 and hr and v2_on:  # grp96 (MIX on union items)
+            blk = k1[4][:, :1] // 2  # an item's blocks: both lists over all of them
+            mix = items is not None
+            vmeta = torch.cat([blk, 0 * blk, 0 * blk, blk], 1)
+            v2 = (vmeta, items[3] if mix else 1, 1, 96, 48 if mix else 64, 1 + mix)
     buf = _alloc(
         ops,
         Tr,
@@ -1211,7 +1222,7 @@ def _sparse_mla_bwd_impl(
         timers,
         items,
         k1,
-        pseg,
+        v2,
     )
     dkv = dkv_out if dkv_out is not None else dkv_bf16
     d_sink = None

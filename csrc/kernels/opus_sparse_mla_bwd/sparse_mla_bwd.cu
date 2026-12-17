@@ -385,7 +385,7 @@ int sparse_mla_bwd_k1_lists(int64_t, int64_t, int, int, int, int64_t, int64_t, i
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
 int sparse_mla_bwd_dkv_partial_v2(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                  int, int, int, int64_t, int, int, int, int64_t) {
+                                  int, int, int, int64_t, int, int, int, int, int64_t) {
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
 int sparse_mla_bwd_pair_prepass(int64_t, int, int, int, int, int, int64_t, int64_t, int64_t,

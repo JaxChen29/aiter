@@ -1905,6 +1905,7 @@ namespace py = pybind11;
           py::arg("topk_tok"),                      \
           py::arg("q_rows"),                        \
           py::arg("b_row"),                         \
+          py::arg("mode"),                          \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_pair_prepass",            \
           &sparse_mla_bwd_pair_prepass,             \
