@@ -33,7 +33,7 @@ it; a second call must give bitwise the same results.
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
   chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
-              tokens (65280), on the pair path (AITER_OPUS_V2=1) the CSR tokens and 4 GiB of
+              tokens (65280), on the pair path (AITER_OPUS_V2) the CSR tokens and 4 GiB of
               kernel 1's records and q rows; explicit counts give near-equal chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
@@ -203,7 +203,7 @@ GRAD_CASES = {
     "topk-tail": Case(T=64, H=32, topk=100),
     "mostly-masked": Case(T=64, H=96, topk=512, npool=512, invalid=0.95),
     # union items at H 16, and at H 8 / 12 even item counts with a short last item, so that
-    # AITER_OPUS_V2=1 pairs them
+    # the pair path (AITER_OPUS_V2) pairs them
     "glm53-tp4": Case(T=128, H=16, topk=128),
     "glm53-tp8": Case(T=124, H=8, topk=256, npool=128),
     "k31-tp8-pairs": Case(T=68, H=12, topk=128),

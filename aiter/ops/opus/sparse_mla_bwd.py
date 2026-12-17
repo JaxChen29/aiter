@@ -41,8 +41,8 @@ dkv_partial for up to 64 heads are in the JIT module. Both hold the kernels of Q
 bitwise the same from run to run.
 
 On gfx1250 every kernel is in its own JIT module (``sparse_mla_bwd_gfx1250.cu``, wave32 WMMA, no code
-object), with the same pipeline and workspaces. With ``AITER_OPUS_ASM_K1=1``, the asm kernel 1 of
-``hsa/gfx1250/sparse_mla_bwd`` runs in place of dq (``K1_ASM``).
+object), with the same pipeline and workspaces. The asm kernel 1 of ``hsa/gfx1250/sparse_mla_bwd``
+runs in place of dq (``K1_ASM``) unless ``AITER_OPUS_ASM_K1=0``.
 """
 
 import ctypes
@@ -84,7 +84,7 @@ KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
     2**30
 )  # elements: a token's heads of q / o / do within 32-bit buffer offsets
-# The asm kernel 1 (gfx1250, Q/K 576, bf16 partial rows; AITER_OPUS_ASM_K1=1) in place of dq: H ->
+# The asm kernel 1 (gfx1250, Q/K 576, bf16 partial rows; AITER_OPUS_ASM_K1) in place of dq: H ->
 # (code object in hsa/gfx1250/sparse_mla_bwd/, tokens per item). Its items are union items of g
 # tokens (tokens at g = 1) on lists in the pre-pass format: 64 rows (60 at H = 12), whose P / dS
 # records it writes in its C layout (64 record heads), or 96 rows (the M96 kernel 1: two lists of
@@ -1178,11 +1178,11 @@ def _sparse_mla_bwd_impl(
     # the tokens the kernels run: the call's, or union items
     run = (q, o, do, lse, idx, None)
     k1 = None
-    if os.environ.get("AITER_OPUS_ASM_K1") == "1" and arch == "gfx1250":
+    if os.environ.get("AITER_OPUS_ASM_K1") != "0" and arch == "gfx1250":
         k1 = K1_ASM.get(H) if d_qk == 576 and not dkv_full_fp32 else None
-    # AITER_OPUS_V2=1: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32 from the tokens'
+    # AITER_OPUS_V2: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32 from the tokens'
     # top-k, H 8 / 12 from the union items' lists) or on the M96 kernel 1's items (H 96 / 48 / 24)
-    v2_on = os.environ.get("AITER_OPUS_V2") == "1"
+    v2_on = os.environ.get("AITER_OPUS_V2") != "0"
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks)
     if not pair:
         plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
@@ -1347,8 +1347,8 @@ def sparse_mla_bwd(
             ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes, Hp = H rounded up to 16
             (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead of ``2 * D_qk`` for
             ``dkv_full_fp32``: at the default bound 10.6 GiB for D_qk 576 at H 32, 13.8 GiB at
-            H 128. With AITER_OPUS_V2=1, pairs of the asm kernel 1's lists (H 64, 32, 12 and
-            8) take the fewest chunks whose P / dS records and q rows stay within 4 GiB each
+            H 128. Unless AITER_OPUS_V2=0, pairs of the asm kernel 1's lists (H 64, 32, 12
+            and 8) take the fewest chunks whose P / dS records and q rows stay within 4 GiB each
             (kernel 1's 32-bit offsets): their workspace can reach about 52 GiB, 41.5 GiB at H 8
             with 69632 tokens. More chunks save memory; fewer are faster. The chunking changes
             the order of the dKV sums across chunks, so other counts give results that differ
