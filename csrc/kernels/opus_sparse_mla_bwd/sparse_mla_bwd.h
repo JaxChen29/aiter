@@ -46,13 +46,15 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
 
 // Union items (gfx1250; gfx950 returns SPARSE_MLA_BWD_ERR_ARGS): an item is g consecutive tokens,
 // its list the union of their top-k lists.  union: the lists of num_items items (indices
-// [num_items * g, topk]) into uidx (int32, -1 past the length) and umask (the item's tokens per
-// entry, bit i: token i) [num_items, lp], lengths into ulen [num_items]; num_kv <= 81600, lp a
-// multiple of 64 >= g * topk, g * topk <= 16384.  dq_union: dq of num_tokens items as tokens of
-// num_heads = g * tok_heads <= 128 heads over the lists (topk = lp <= 16384); tok_heads 0 is dq.
-// dkv_partial_seg: dkv_partial whose token t takes the Q / dO rows of t / seg.
-int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_kv, int lp,
-                         int64_t uidx, int64_t umask, int64_t ulen, int64_t stream);
+// [num_tokens, topk]: the last item may hold fewer tokens) into uidx (int32, -1 past the length)
+// and umask (the item's tokens per entry, bit i: token i) [num_items, lp], lengths into ulen
+// [num_items]; num_kv <= 81600, lp a multiple of 64 >= g * topk, g * topk <= 16384.  dq_union: dq
+// of num_tokens items as tokens of num_heads = g * tok_heads <= 128 heads over the lists (topk =
+// lp <= 16384); tok_heads 0 is dq.  dkv_partial_seg: dkv_partial whose token t takes the Q / dO
+// rows of t / seg.
+int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_tokens,
+                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen,
+                         int64_t stream);
 int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse,
                             int64_t indices, int64_t dq, int64_t p, int64_t ds, int64_t delta,
                             int num_tokens, int num_heads, int topk, int num_kv, int qk_dim,
@@ -98,7 +100,7 @@ int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int nu
 int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
                                   int64_t partial, int64_t trash, int num_tokens, int topk, int seg,
                                   int64_t meta, int topk_tok, int q_rows, int b_row, int mode,
-                                  int64_t stream);
+                                  int rows, int64_t stream);
 int sparse_mla_bwd_pair_prepass(int64_t topk, int num_tokens, int topk_k, int topk_stride,
                                 int num_kv, int item_tokens, int64_t rows1, int64_t lens1,
                                 int64_t uni, int64_t meta, int list_stride, int union_stride,

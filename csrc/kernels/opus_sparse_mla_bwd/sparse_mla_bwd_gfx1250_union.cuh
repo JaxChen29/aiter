@@ -19,8 +19,9 @@ namespace opus_sparse_mla_bwd::gfx1250 {
 constexpr int UNION_THREADS = 1024, UNION_KV_MAX = 81600, UNION_SLOTS = 8 * 2048;
 
 __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, int g, int topk,
-                                                              int num_kv, int lp, int* uidx,
-                                                              unsigned char* umask, int* ulen) {
+                                                              int num_tokens, int num_kv, int lp,
+                                                              int* uidx, unsigned char* umask,
+                                                              int* ulen) {
     __shared__ unsigned map[UNION_KV_MAX / 4];   // byte r % 4 of word r / 4: row r's tokens
     __shared__ unsigned dup[UNION_SLOTS];        // repeated slots: 8 row + token
     __shared__ int wsum[UNION_THREADS / WAVE], ndup;
@@ -30,11 +31,12 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
     // waited for each load)
     constexpr int SPT = UNION_SLOTS / UNION_THREADS;
     const int* ix = idx + (long)item * g * topk;
+    const int ns = min(num_tokens - item * g, g) * topk;   // the slots of the item's tokens
     int rs[SPT];
 #pragma unroll
     for (int k = 0; k < SPT; ++k) {
         const int e = tid + k * UNION_THREADS;
-        rs[k] = e < g * topk ? ix[e] : -1;
+        rs[k] = e < ns ? ix[e] : -1;
     }
     for (int i = tid; i < nw; i += UNION_THREADS) map[i] = 0;
     if (tid == 0) ndup = 0;

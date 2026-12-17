@@ -29,7 +29,8 @@ struct grp96_groups {
 
 template<class T, bool MIX>
 __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
-    sparse_mla_bwd_dkv_partial_kargs kargs, int seg, const int4* meta, int topk_tok, int b_row) {
+    sparse_mla_bwd_dkv_partial_kargs kargs, int seg, const int4* meta, int topk_tok, int b_row,
+    int rows) {
     constexpr int HP = 128;
     using LY = dkv_partial_layout<T, HP, false>;
     // RT: a block's records of one tensor, 2 list slots of 8 KB (RF layout)
@@ -95,9 +96,11 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
     copy_block(0, 0);
 
     auto g_q = opus::make_gmem(kargs.ptr_q + (long)qt * kargs.q_token_stride,
-                               (unsigned)(((num_heads - 1) * kargs.q_head_stride + D) * 2));
+                               unit_bytes(qt, kargs.q_token_stride, kargs.q_head_stride,
+                                          num_heads, D, rows));
     auto g_do = opus::make_gmem(kargs.ptr_do + (long)qt * kargs.do_token_stride,
-                                (unsigned)(((num_heads - 1) * kargs.do_head_stride + 512) * 2));
+                                unit_bytes(qt, kargs.do_token_stride, kargs.do_head_stride,
+                                           num_heads, 512, rows));
     OPUS_LDS_ADDR char* s_q = s_out;
     OPUS_LDS_ADDR char* s_do = s_out + 32 * QP;
     const int a_lane = (8 * g + lane % 8), a_hi = 16 * ((lane / 8) % 2);

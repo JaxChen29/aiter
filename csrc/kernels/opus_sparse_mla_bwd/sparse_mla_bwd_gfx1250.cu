@@ -287,16 +287,20 @@ int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int6
     return qk_dim == 576 ? dq_launch<d576_t>(kargs, u, s) : dq_launch<d512_t>(kargs, u, s);
 }
 
-// The union lists of num_items items of g tokens (indices [num_items * g, topk]) into uidx /
-// umask [num_items, lp] and ulen [num_items].
-int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_kv, int lp,
-                         int64_t uidx, int64_t umask, int64_t ulen, int64_t stream) {
+// The union lists of num_items items of g tokens (indices [num_tokens, topk]: the last item's
+// tokens may end early) into uidx / umask [num_items, lp] and ulen [num_items].
+int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_tokens,
+                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen,
+                         int64_t stream) {
     if (g < 2 || g > 8 || num_kv > g1250::UNION_KV_MAX || lp % d576_t::BLOCK_KEYS ||
         lp < g * topk || g * topk > g1250::UNION_SLOTS)
         return SPARSE_MLA_BWD_ERR_SHAPE;
+    if (num_items < 1 || num_tokens <= (num_items - 1) * g || num_tokens > num_items * g)
+        return SPARSE_MLA_BWD_ERR_ARGS;
     hipLaunchKernelGGL(g1250::union_kernel, dim3(num_items), dim3(g1250::UNION_THREADS), 0,
-                       ptr_of<ihipStream_t>(stream), ptr_of<const int>(indices), g, topk, num_kv,
-                       lp, ptr_of<int>(uidx), ptr_of<unsigned char>(umask), ptr_of<int>(ulen));
+                       ptr_of<ihipStream_t>(stream), ptr_of<const int>(indices), g, topk,
+                       num_tokens, num_kv, lp, ptr_of<int>(uidx), ptr_of<unsigned char>(umask),
+                       ptr_of<int>(ulen));
     return (int)hipGetLastError();
 }
 
@@ -463,15 +467,16 @@ int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int nu
 // layout: unit u (num_tokens / seg of them) is a pair of lists over its union of seg x topk slots
 // (dest from u seg topk; -1: trash), meta[u] = (a_blk, 0, b0, b_blk); list t's RF records at
 // (2 u + t) topk_tok 64 heads, its record block r is union block r (t = 0) or b0 + r; the unit's
-// q / do rows from u q_rows, list 1's from row b_row. mode 0: lists of 64 record heads (rows past
-// 64 + b_row are not read), 1: the M96 kernel 1's 64 + 32 heads, 2: its 48 + 48 (MIX).
+// q / do rows from u q_rows, list 1's from row b_row, those from row `rows` on (past a short last
+// union item's tokens) read as 0. mode 0: lists of 64 record heads (rows past 64 + b_row are not
+// read), 1: the M96 kernel 1's 64 + 32 heads, 2: its 48 + 48 (MIX).
 int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
                                   int64_t partial, int64_t trash, int num_tokens, int topk, int seg,
                                   int64_t meta, int topk_tok, int q_rows, int b_row, int mode,
-                                  int64_t stream) {
+                                  int rows, int64_t stream) {
     if (seg < 1 || num_tokens < seg || num_tokens % seg || topk < 64 || topk % 64 ||
         topk_tok < 64 || topk_tok % 64 || b_row < 1 || b_row > 64 || q_rows < b_row || mode < 0 ||
-        mode > 2)
+        mode > 2 || rows < 1 || rows > num_tokens / seg * q_rows)
         return SPARSE_MLA_BWD_ERR_ARGS;
     const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
                                                  ptr_of<const bf16_t>(dout),
@@ -492,13 +497,13 @@ int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds
     const dim3 grid(num_tokens / seg);
     if (mode == 0)
         hipLaunchKernelGGL(g1250::dkv_partial_grp_kernel<d576_t>, grid, dim3(256), 0, s, kargs, seg,
-                           m, topk_tok, b_row);
+                           m, topk_tok, b_row, rows);
     else if (mode == 1)
         hipLaunchKernelGGL((g1250::dkv_partial_grp96_kernel<d576_t, false>), grid, dim3(256), 0, s,
-                           kargs, seg, m, topk_tok, b_row);
+                           kargs, seg, m, topk_tok, b_row, rows);
     else
         hipLaunchKernelGGL((g1250::dkv_partial_grp96_kernel<d576_t, true>), grid, dim3(256), 0, s,
-                           kargs, seg, m, topk_tok, b_row);
+                           kargs, seg, m, topk_tok, b_row, rows);
     return (int)hipGetLastError();
 }
 

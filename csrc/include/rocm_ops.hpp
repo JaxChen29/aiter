@@ -1747,6 +1747,7 @@ namespace py = pybind11;
           py::arg("num_items"),                     \
           py::arg("g"),                             \
           py::arg("topk"),                          \
+          py::arg("num_tokens"),                    \
           py::arg("num_kv"),                        \
           py::arg("lp"),                            \
           py::arg("uidx"),                          \
@@ -1906,6 +1907,7 @@ namespace py = pybind11;
           py::arg("q_rows"),                        \
           py::arg("b_row"),                         \
           py::arg("mode"),                          \
+          py::arg("rows"),                          \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_pair_prepass",            \
           &sparse_mla_bwd_pair_prepass,             \

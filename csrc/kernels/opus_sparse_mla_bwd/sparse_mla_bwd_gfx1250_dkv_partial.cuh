@@ -23,6 +23,14 @@
 
 namespace opus_sparse_mla_bwd::gfx1250 {
 
+// The bytes of a v2 unit's Q or dO rows (unit u at u * stride elements, rows rs apart, heads rows of
+// d) below row `rows` of the chunk: the rows past a short last union item's tokens read as 0.
+__device__ __forceinline__ unsigned unit_bytes(int u, int stride, int rs, int heads, int d,
+                                               int rows) {
+    const long end = (long)rows * rs - (long)u * stride, all = (long)(heads - 1) * rs + d;
+    return (unsigned)(2 * (end < 0 ? 0 : end < all ? end : all));
+}
+
 template<class T, int HP, bool F32>
 struct dkv_partial_layout {
     static constexpr int NG = (HP + 31) / 32;

@@ -159,6 +159,7 @@ def _make_ops(module):
         num_items: int,
         g: int,
         topk: int,
+        num_tokens: int,
         num_kv: int,
         lp: int,
         uidx: int,
@@ -330,6 +331,7 @@ def _make_ops(module):
         q_rows: int,
         b_row: int,
         mode: int,
+        rows: int,
         stream: int,
     ) -> int: ...
 
@@ -773,31 +775,37 @@ def _union_plan(H, topk, num_kv, g=None):
     return g, -(-g * topk // seg_len), seg_len
 
 
+def _items(t, g, fill=0, pad=True):
+    """t [T, ...] as items of g tokens [n, g t.shape[1], ...] (contiguous): n = ceil(T / g), the
+    tokens past T fill (a copy of t); pad=False: the first T // g items, a view whose storage
+    holds the short last item's tokens too (kernels read them up to a row bound)."""
+    if t.shape[0] % g and pad:
+        t = F.pad(t, (0, 0) * (t.ndim - 1) + (0, g - t.shape[0] % g), value=fill)
+    t = t.contiguous()
+    n = t.shape[0] // g
+    return t[: n * g].view(n, g * t.shape[1], *t.shape[2:])
+
+
 def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force=False):
-    """q / o / do / lse as items [n, g H, ...] (contiguous; the tokens past T zero, lse +inf so
-    that their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg
-    cut down to the fewest that hold the longest list (a second host sync).
+    """q / o / do / lse as items [n, g H, ...] (_items: the tokens past T zero, lse +inf so that
+    their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg cut
+    down to the fewest that hold the longest list (a second host sync).
     Returns them and (umask, ulen, H, seg) for _run, or None when the lists of UNION_SAMPLE evenly
     spaced items (one host sync; all items' lists follow it) are less than a third shorter than
     their tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial
-    rows save; ``force``: union items always (the asm kernel 1), with no sample."""
+    rows save; ``force``: union items always (the asm kernel 1), with no sample, and a short last
+    item unpadded (_items' pad=False: the caller pads it unless its kernels bound rows).
+    """
     T, H, _ = q.shape
     n = -(-T // g)
-    pad = n * g - T
-
-    def items(t, fill):
-        t = F.pad(t, (0, 0) * (t.ndim - 1) + (0, pad), value=fill) if pad else t
-        return t.contiguous().view(n, g * H, *t.shape[2:])
-
     lp = seg * seg_len
     uidx = torch.empty((n, lp), dtype=torch.int32, device=q.device)
     umask = torch.empty((n, lp), dtype=torch.uint8, device=q.device)
     ulen = torch.empty(n, dtype=torch.int32, device=q.device)
-    idx = F.pad(idx, (0, 0, 0, pad), value=-1) if pad else idx
     topk, stream = idx.shape[1], _raw_stream(q.get_device())
 
-    def union(ix, m):  # the lists of the m items of ix, to the first m rows
-        args = (ix.data_ptr(), m, g, topk, num_kv, lp)
+    def union(ix, m, tokens):  # the lists of the m items of ix [tokens, topk]
+        args = (ix.data_ptr(), m, g, topk, tokens, num_kv, lp)
         args += (uidx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), stream)
         _check(ops.union(*args), "union")
 
@@ -808,16 +816,15 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
     )
     if e:
         e[0].record()
-    ix = idx.view(n, g * topk)
     use = force
     if not force:
-        smp = ix[:: max(n // UNION_SAMPLE, 1)].contiguous()
+        smp = _items(idx, g, -1)[:: max(n // UNION_SAMPLE, 1)].contiguous()
         m = smp.shape[0]
-        union(smp, m)
+        union(smp, m, m * g)
         use = 3 * int(ulen[:m].sum()) <= 2 * m * g * topk
     if use:
         if force or m < n:
-            union(ix, n)
+            union(idx, n, T)
         seg = max(1, -(-int(ulen.max()) // seg_len))
         uidx = uidx[:, : seg * seg_len].contiguous()
         umask = umask[:, : seg * seg_len].contiguous()
@@ -826,8 +833,8 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
         timers.setdefault("union", []).append(tuple(e))
     if not use:
         return None
-    lse = items(lse, float("inf"))
-    return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
+    fills = ((q, 0), (o, 0), (do, 0), (lse, float("inf")))
+    return *(_items(t, g, f, not force) for t, f in fills), uidx, (umask, ulen, H, seg)
 
 
 def _pairs(n, L, num_chunks, grid=1):
@@ -866,7 +873,7 @@ def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1):
     return pairs and ((g, g * topk, pairs[0]), *pairs[1:])
 
 
-def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
+def _k1_inputs(ops, run, items, num_kv, timers, pair=None, token_rows=None):
     """The asm kernel 1's inputs: its lists in the pre-pass format (k1_lists: a used entry is row |
     token bits << 24, an unused one its list's first row with no bit), their lengths, delta =
     rowsum(o * do) (ODO-512) and the M96 kernel 1's tile meta (the item's two lists share every
@@ -876,7 +883,8 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
     pair = (g, L, U): kernel 1's lists as pairs 2p, 2p + 1 in the group layout, of union items
     (union_pairs on their lists) or of g tokens (pair_prepass on the tokens' top-k; the run's
     tensors become the lists' [T / g, g H, ...]); the run's top-k becomes the pairs' unions [pairs,
-    U] and the meta theirs, (a_blk, 0, b0, b_blk).
+    U] and the meta theirs, (a_blk, 0, b0, b_blk). token_rows: the o / do rows holding tokens
+    (ODO's; a short last union item's rows past them are left to kernel 1's row bound), else all.
     """
     q, o, do, lse, idx = (t.contiguous() for t in run)
     e = (
@@ -904,9 +912,9 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
             _check(ops.pair_prepass(*args), "pair_prepass")
             q, o, do = (t.view(2 * n, g * t.shape[1], t.shape[2]) for t in (q, o, do))
             lse = lse.view(2 * n, -1)
-        idx = uni
+        idx, lists = uni, 2 * n
     else:
-        n = idx.shape[0]
+        n = lists = idx.shape[0]
         umask, lens = items[:2] if items else (None, idx.new_empty(n))
         rows, meta = torch.empty_like(idx), idx.new_empty((n, 4))
         mask = 0 if umask is None else umask.data_ptr()
@@ -914,8 +922,8 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
         _check(
             ops.k1_lists(*args, lens.data_ptr(), meta.data_ptr(), stream), "k1_lists"
         )
-    delta = torch.empty(lse.shape, dtype=torch.float32, device=q.device)
-    n = delta.numel()
+    delta = torch.empty((lists, q.shape[1]), dtype=torch.float32, device=q.device)
+    n = token_rows or delta.numel()
     args = (o.data_ptr(), do.data_ptr(), delta.data_ptr(), n)
     odo = f"_ZN5aiter{len(_ODO)}{_ODO}E"
     _check(_asm_launch(ops, _ODO, odo, _ODO_ARGS, args, -(-n // 128), stream), "odo")
@@ -942,6 +950,7 @@ def _run(
     items=None,
     k1=None,
     v2=None,
+    token_rows=None,
 ):
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
     dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
@@ -958,9 +967,11 @@ def _run(
     in its place on units of per items (q_rows rows, list b's from b_row), the CSR and it taking a
     unit's list as seg tokens, its (a_blk, 0, b0, b_blk) at meta: mode 0 on pairs of kernel 1's
     lists (_k1_inputs' pair: idx the pairs' unions, chunks of whole pairs), 1 / 2 on the M96 kernel
-    1's items (tokens / union items).
+    1's items (tokens / union items). token_rows: the q / do / lse rows that hold tokens (else all);
+    the asm kernel 1 at H 12 (q_rows) and dkv_partial_v2 read the rows past them (a short last
+    union item's) as 0.
     """
-    T, H, d_qk = q.shape
+    H, d_qk = q.shape[1:]
     num_kv, topk = kv2.shape[0], idx.shape[1]
     # seg: CSR tokens an item of the run, or with v2 a unit of per items
     seg, per = v2[1:3] if v2 else (items[3] if items else 1, 1)
@@ -988,6 +999,8 @@ def _run(
     freed = [None, None]  # dkv_partial done with the records of buffer i % 2
     for i, (c0, c1) in enumerate(itertools.pairwise(bounds)):
         n = c1 - c0
+        # the chunk's q rows that hold tokens
+        qrows = min(c1 * H, token_rows or c1 * H) - c0 * H
         qc, oc, doc, lc = q[c0:c1], o[c0:c1], do[c0:c1], lse[c0:c1]
         ic, nc = idx[c0 // per : c1 // per], n // per
         p, ds = buf["p"][i % 2], buf["ds"][i % 2]
@@ -1031,7 +1044,7 @@ def _run(
                 k1_args += (rows.shape[1], meta[c0:c1].data_ptr(), ds.data_ptr(), grid)
             else:
                 fmt = _K1_ARGS
-                k1_args += (n * H, grid, ds.data_ptr())
+                k1_args += (qrows, grid, ds.data_ptr())
             launch(
                 "dq",
                 main,
@@ -1102,7 +1115,7 @@ def _run(
         )
         if v2:
             v2_args = partial_args[:7] + (nc * seg, topk // seg, seg)
-            v2_args += (v2[0][c0 // per :].data_ptr(), rows.shape[1], *v2[3:])
+            v2_args += (v2[0][c0 // per :].data_ptr(), rows.shape[1], *v2[3:], qrows)
             launch("dkv_partial", side, ops.dkv_partial_v2, *v2_args)
         elif k1:
             # the M96 kernel 1's lists: 48 + 48 rows of two tokens, 64 + 32 of one
@@ -1117,7 +1130,7 @@ def _run(
         freed[i % 2].record(side)
         # dkv_reduce: with dkv_out every chunk adds to it; else the fp32 sum of the chunks lives
         # in dkv_acc (none with one chunk) and the last chunk writes bf16
-        first, last = c0 == 0, c1 == T
+        first, last = c0 == 0, c1 == bounds[-1]
         if dkv_out is not None:
             dst, out16, acc = dkv_out, None, True
         elif last:
@@ -1211,16 +1224,25 @@ def _sparse_mla_bwd_impl(
                 or run
             )
     *run, items = run
-    Tr, Hr = run[0].shape[:2]
+    Tr, Hr = run[4].shape[0], run[0].shape[1]  # tokens or union items, their q rows
     topk = run[4].shape[1]
     if k1 and v2_on and items and H in (8, 12):  # lists of Hr // H tokens
         pair = _pairs(Tr, topk, num_chunks, grid)
         pair = pair and ((Hr // H, topk, pair[0]), *pair[1:])
+    # a short last union item: read up to its tokens' rows on the pair path at H 12, whose kernels
+    # all bound their rows (opus_k1_h12 by q_rows, ODO, dkv_partial_v2), else padded
+    token_rows = None
+    if run[0].shape[0] < Tr:
+        if pair and H == 12:
+            token_rows = T * H
+        else:
+            fills = ((q, 0), (o, 0), (do, 0), (lse, float("inf")))
+            run[:4] = (_items(t, Hr // H, f) for t, f in fills)
     if pair:  # records [lists, L + 64, 64]; the CSR takes a pair's union as pseg tokens
         (_, L, U), pseg, bounds = pair
-        run, k1_in = _k1_inputs(ops, run, items, num_kv, timers, pair[0])
+        run, k1_in = _k1_inputs(ops, run, items, num_kv, timers, pair[0], token_rows)
         k1, items, topk = (k1[0], *k1_in), None, U // pseg
-        Tr, Hr = run[0].shape[:2]
+        Tr, Hr = bounds[-1], run[0].shape[1]
         tc = max(b - a for a, b in itertools.pairwise(bounds)) // 2 * pseg
         rec = (tc // pseg * 2, L + 64, 64)
         # mode 0, q rows: a pair's two lists of Hr, list b's from row Hr
@@ -1287,6 +1309,7 @@ def _sparse_mla_bwd_impl(
         items,
         k1,
         v2,
+        token_rows,
     )
     dkv = dkv_out if dkv_out is not None else dkv_bf16
     d_sink = None
