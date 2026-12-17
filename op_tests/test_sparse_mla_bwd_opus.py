@@ -34,8 +34,8 @@ it; a second call must give bitwise the same results.
               ``dkv_full_fp32``
   chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
               tokens (65280), on the pair path (AITER_OPUS_V2=1) the union entries (twice
-              that), the CSR tokens and 4 GiB of kernel 1's records and q rows, two chunks at
-              least; explicit counts give near-equal chunks
+              that), the CSR tokens and 4 GiB of kernel 1's records and q rows; explicit counts
+              give near-equal chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
 Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 and gfx1250.
@@ -542,7 +542,7 @@ def check_chunks():
     # (lists, list entries): GLM-5 CP8 / CP4 / CP1, Kimi-M CP1, a chunk's q rows within 4 GiB,
     # one pair
     pairs = {
-        (8704, 2048): 2,
+        (8704, 2048): 1,
         (8704, 4096): 2,
         (8704, 6144): 4,
         (6554, 4096): 2,
