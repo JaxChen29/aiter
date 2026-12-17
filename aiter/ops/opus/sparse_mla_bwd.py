@@ -350,6 +350,22 @@ def _make_ops(module):
         stream: int,
     ) -> int: ...
 
+    @op("sparse_mla_bwd_union_pairs")
+    def union_pairs(
+        uidx: int,
+        umask: int,
+        ulen: int,
+        n_items: int,
+        lp: int,
+        num_kv: int,
+        rows1: int,
+        lens1: int,
+        uni: int,
+        meta: int,
+        union_stride: int,
+        stream: int,
+    ) -> int: ...
+
     @op("sparse_mla_bwd_dkv_reduce_ws_rows")
     def dkv_reduce_ws_rows(n_entries: int, num_kv: int, qk_dim: int) -> int: ...
 
@@ -399,6 +415,7 @@ def _make_ops(module):
         "k1_lists": k1_lists,
         "dkv_partial_v2": dkv_partial_v2,
         "pair_prepass": pair_prepass,
+        "union_pairs": union_pairs,
         "csr_ws_bytes": csr_ws_bytes,
         "csr_temp_bytes": csr_temp_bytes,
         "csr_transpose": csr_transpose,
@@ -799,24 +816,32 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
     return items(q, 0), items(o, 0), items(do, 0), lse, uidx, (umask, ulen, H, seg)
 
 
-def _pair_plan(T, H, topk, num_kv, num_chunks):
-    """The asm kernel 1 at H 64 / 32: its lists of g = 64 / H tokens as pairs 2p, 2p + 1, whose
-    unions in the group layout (L entries a list, U a pair, seg CSR segments of at most TOPK_MAX)
-    the CSR and dkv_partial_v2 take. Returns ((g, L, U), seg, bounds), the bounds in lists of
-    chunks of whole pairs, or None: other H, tokens that don't make whole pairs, num_kv past the
-    pre-pass's 2^24 rows, or a chunk's records or q rows of 4 GiB or more (kernel 1's 32-bit
+def _pairs(n, L, num_chunks):
+    """The asm kernel 1's n lists of at most L entries as pairs 2p, 2p + 1, whose unions in the
+    group layout (U entries a pair, seg CSR segments of at most TOPK_MAX) the CSR and
+    dkv_partial_v2 take. Returns (U, seg, bounds), the bounds in lists of chunks of whole pairs, or
+    None: an odd n, or a chunk's records or q rows of 4 GiB or more (kernel 1's 32-bit
     offsets)."""
-    g = {64: 1, 32: 2}.get(H)
-    if not g or T % (2 * g) or num_kv > 1 << 24:
+    if n % 2:
         return None
-    L = g * topk  # topk: a multiple of TOPK_ALIGN
     seg = -(-2 * L // TOPK_MAX)
     U = -(-2 * L // (64 * seg)) * 64 * seg
-    bounds = [2 * b for b in _chunk_bounds(T // (2 * g), U, num_chunks, seg)]
+    bounds = [2 * b for b in _chunk_bounds(n // 2, U, num_chunks, seg)]
     tc = max(b - a for a, b in itertools.pairwise(bounds))
     if tc * max((L + 64) * 128, 64 * 1152) >= 2**32:
         return None
-    return (g, L, U), seg, bounds
+    return U, seg, bounds
+
+
+def _pair_plan(T, H, topk, num_kv, num_chunks):
+    """H 64 / 32: kernel 1's lists of g = 64 / H tokens as pairs (_pairs) from the tokens' top-k
+    (pair_prepass, L = g topk). Returns ((g, L, U), seg, bounds), or None: other H, tokens that
+    don't make whole pairs, or num_kv past the pre-pass's 2^24 rows."""
+    g = {64: 1, 32: 2}.get(H)
+    if not g or T % (2 * g) or num_kv > 1 << 24:
+        return None
+    pairs = _pairs(T // g, g * topk, num_chunks)  # topk: a multiple of TOPK_ALIGN
+    return pairs and ((g, g * topk, pairs[0]), *pairs[1:])
 
 
 def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
@@ -826,9 +851,10 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
     entry: 32-row tiles of list a, shared, list b's first, list b). Tokens keep their top-k order:
     every slot is walked, the unused ones masked (sorting cost more than it saved). Returns the
     run's tensors (contiguous) and (rows, lens, delta, meta).
-    pair = (g, L, U) (_pair_plan): the lists of g tokens as pairs 2p, 2p + 1 in the group layout
-    (pair_prepass on the tokens' top-k); the run's tensors become the lists' [T / g, g H, ...], its
-    top-k the pairs' unions [T / 2g, U] and the meta theirs, (a_blk, 0, b0, b_blk).
+    pair = (g, L, U): kernel 1's lists as pairs 2p, 2p + 1 in the group layout, of union items
+    (union_pairs on their lists) or of g tokens (pair_prepass on the tokens' top-k; the run's
+    tensors become the lists' [T / g, g H, ...]); the run's top-k becomes the pairs' unions [pairs,
+    U] and the meta theirs, (a_blk, 0, b0, b_blk).
     """
     q, o, do, lse, idx = (t.contiguous() for t in run)
     e = (
@@ -841,15 +867,22 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None):
     stream = _raw_stream(q.get_device())
     if pair:
         g, L, U = pair
-        (T, K), n = idx.shape, idx.shape[0] // (2 * g)
+        n = idx.shape[0] // (1 if items else g) // 2  # pairs
         i32 = {"dtype": torch.int32, "device": q.device}
         rows, lens = torch.empty((2 * n, L + 64), **i32), torch.empty(2 * n, **i32)
         uni, meta = torch.empty((n, U), **i32), torch.empty((n, 4), **i32)
-        args = (idx.data_ptr(), T, K, K, num_kv, g, rows.data_ptr(), lens.data_ptr())
-        args += (uni.data_ptr(), meta.data_ptr(), L, U, stream)
-        _check(ops.pair_prepass(*args), "pair_prepass")
-        q, o, do = (t.view(2 * n, g * t.shape[1], t.shape[2]) for t in (q, o, do))
-        lse, idx = lse.view(2 * n, -1), uni
+        out = (rows.data_ptr(), lens.data_ptr(), uni.data_ptr(), meta.data_ptr())
+        if items:
+            umask, ulen = items[:2]
+            args = (idx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), 2 * n, L, num_kv)
+            _check(ops.union_pairs(*args, *out, U, stream), "union_pairs")
+        else:
+            T, K = idx.shape
+            args = (idx.data_ptr(), T, K, K, num_kv, g, *out, L, U, stream)
+            _check(ops.pair_prepass(*args), "pair_prepass")
+            q, o, do = (t.view(2 * n, g * t.shape[1], t.shape[2]) for t in (q, o, do))
+            lse = lse.view(2 * n, -1)
+        idx = uni
     else:
         n = idx.shape[0]
         umask, lens = items[:2] if items else (None, idx.new_empty(n))
@@ -1141,20 +1174,11 @@ def _sparse_mla_bwd_impl(
     k1 = None
     if os.environ.get("AITER_OPUS_ASM_K1") == "1" and arch == "gfx1250":
         k1 = K1_ASM.get(H) if d_qk == 576 and not dkv_full_fp32 else None
-    # AITER_OPUS_V2=1: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32) or on the M96
-    # kernel 1's items (H 96 / 48 / 24)
+    # AITER_OPUS_V2=1: dkv_partial_v2, on kernel 1's lists as pairs (H 64 / 32 from the tokens'
+    # top-k, H 8 / 12 from the union items' lists) or on the M96 kernel 1's items (H 96 / 48 / 24)
     v2_on = os.environ.get("AITER_OPUS_V2") == "1"
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks)
-    if pair:  # records [lists, L + 64, 64]; the CSR takes a pair's union as pseg tokens
-        (_, L, U), pseg, bounds = pair
-        run, k1_in = _k1_inputs(ops, run[:5], None, num_kv, timers, pair[0])
-        k1, items, topk = (k1[0], *k1_in), None, U // pseg
-        Tr, Hr = run[0].shape[:2]
-        tc = max(b - a for a, b in itertools.pairwise(bounds)) // 2 * pseg
-        rec = (tc // pseg * 2, L + 64, 64)
-        # mode 0, q rows: a pair's two lists of Hr, list b's from row Hr
-        v2 = (k1[4], pseg, 2, 2 * Hr, Hr, 0)
-    else:
+    if not pair:
         plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
         if k1 and k1[1] != (plan[0] if plan else 1):  # its code object's items
             k1 = None
@@ -1163,9 +1187,22 @@ def _sparse_mla_bwd_impl(
                 _union_items(ops, q, o, do, lse, idx, num_kv, *plan, timers, bool(k1))
                 or run
             )
-        *run, items = run
+    *run, items = run
+    Tr, Hr = run[0].shape[:2]
+    topk = run[4].shape[1]
+    if k1 and v2_on and items and H in (8, 12):  # lists of Hr // H tokens
+        pair = _pairs(Tr, topk, num_chunks)
+        pair = pair and ((Hr // H, topk, pair[0]), *pair[1:])
+    if pair:  # records [lists, L + 64, 64]; the CSR takes a pair's union as pseg tokens
+        (_, L, U), pseg, bounds = pair
+        run, k1_in = _k1_inputs(ops, run, items, num_kv, timers, pair[0])
+        k1, items, topk = (k1[0], *k1_in), None, U // pseg
         Tr, Hr = run[0].shape[:2]
-        topk = run[4].shape[1]
+        tc = max(b - a for a, b in itertools.pairwise(bounds)) // 2 * pseg
+        rec = (tc // pseg * 2, L + 64, 64)
+        # mode 0, q rows: a pair's two lists of Hr, list b's from row Hr
+        v2 = (k1[4], pseg, 2, 2 * Hr, Hr, 0)
+    else:
         bounds = _chunk_bounds(Tr, topk, num_chunks, items[3] if items else 1)
         tc = max(b - a for a, b in itertools.pairwise(bounds))
         # the M96 kernel 1's records: two lists of 64 heads

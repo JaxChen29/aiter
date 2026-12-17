@@ -1922,6 +1922,20 @@ namespace py = pybind11;
           py::arg("list_stride"),                   \
           py::arg("union_stride"),                  \
           py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_union_pairs",             \
+          &sparse_mla_bwd_union_pairs,              \
+          py::arg("uidx"),                          \
+          py::arg("umask"),                         \
+          py::arg("ulen"),                          \
+          py::arg("n_items"),                       \
+          py::arg("lp"),                            \
+          py::arg("num_kv"),                        \
+          py::arg("rows1"),                         \
+          py::arg("lens1"),                         \
+          py::arg("uni"),                           \
+          py::arg("meta"),                          \
+          py::arg("union_stride"),                  \
+          py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_reduce_ws_rows",      \
           &sparse_mla_bwd_dkv_reduce_ws_rows,       \
           py::arg("n_entries"),                     \

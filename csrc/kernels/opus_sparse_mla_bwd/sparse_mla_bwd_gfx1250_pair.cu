@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 //
-// The pair pre-pass of the v2 dkv_partial (ported from the split path's sparse_mla_bwd_prepass.cu).
-// Pair p of items of IT tokens (items 2p and 2p + 1, tokens 2 IT p .. 2 IT p + 2 IT - 1) is sorted
-// as one item of 2 IT tokens, one int32 entry per (row, occurrence): a key joins the previous key's
-// entry when it is the same row of another token, so a row a token selects twice stays two
-// entries. Outputs, in the group layout of sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh:
+// The pair builders of the v2 dkv_partial. pair_prepass (ported from the split path's
+// sparse_mla_bwd_prepass.cu): pair p of items of IT tokens (items 2p and 2p + 1, tokens 2 IT p ..
+// 2 IT p + 2 IT - 1) is sorted as one item of 2 IT tokens, one int32 entry per (row, occurrence): a
+// key joins the previous key's entry when it is the same row of another token, so a row a token
+// selects twice stays two entries. union_pairs: the same layout from OPUS's union lists of the two
+// items (below). Outputs, in the group layout of sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh:
 // - uni: the union, a's own entries, the shared ones and b's own (rows), -1 past them;
 // - rows1: kernel 1's two lists of list_stride + 64 slots, a's the union's first A + S entries and
 //   b's its entries from block b0 = A / 64 with the slots before them masked, each row | the
@@ -35,6 +36,7 @@ constexpr int kTokBits       = 3; // key = row << 3 | token, so at most 8 tokens
 constexpr int kTokMask       = (1 << kTokBits) - 1;
 constexpr int kMaxTopk       = 2048; // keys a pair: 2 IT kMaxTopk <= 2^13
 constexpr unsigned int kNone = ~0u; // masked and padding slots, above every key
+constexpr int kUnionKvMax    = 81600; // OPUS's UNION_KV_MAX: union lists' KV rows (LDS maps)
 
 // A valid key starts an entry unless it is the previous key's row, of another token.
 __device__ __forceinline__ bool starts_entry(unsigned int key, unsigned int prev)
@@ -278,6 +280,156 @@ __global__ __launch_bounds__((1 << M) / KPT) void pair_prepass_kernel(const int*
     meta[item]          = make_int4((na + 63) / 64, 0, b0, (blen + 63) / 64);
 }
 
+// Pairs of OPUS's union lists (items 2p and 2p + 1: their distinct rows in order with their
+// tokens' bits, then the repeated slots with one bit each, -1 past ulen) in the same layout: a
+// distinct row of both lists is a shared entry, every other entry (the repeats too) its list's own,
+// each class in list order; the pads are the list's first row (b: else a's). One workgroup a pair:
+// b's distinct rows' bits go to an LDS byte map over the KV rows and a's distinct rows to a bitmap,
+// a lookup classes each entry, a block reduction counts the classes and rounds of block scans place
+// them.
+template <int BlockSize>
+__global__ __launch_bounds__(BlockSize) void union_pairs_kernel(const int* __restrict__ uidx,
+                                                                 const uint8_t* __restrict__ umask,
+                                                                 const int* __restrict__ ulen,
+                                                                 int n_items,
+                                                                 int lp,
+                                                                 int num_kv,
+                                                                 int union_stride,
+                                                                 int* __restrict__ rows1,
+                                                                 int* __restrict__ lens1,
+                                                                 int* __restrict__ uni,
+                                                                 int4* __restrict__ meta)
+{
+    using scan_t = rocprim::block_scan<uint64_t, BlockSize>;
+    // byte r % 4 of bmap word r / 4: b's bits of distinct row r; bit r % 32 of amap word r / 32:
+    // r is a distinct row of a
+    __shared__ unsigned bmap[kUnionKvMax / 4];
+    __shared__ unsigned amap[kUnionKvMax / 32];
+    __shared__ typename scan_t::storage_type storage;
+    __shared__ int dist[2], cnt[3];
+    const int p = blockIdx.x, tid = threadIdx.x;
+    if(2 * p + 1 >= n_items || num_kv > kUnionKvMax) // launch guards: a bad launch exits
+        return;
+    const int* ua        = uidx + static_cast<int64_t>(2 * p) * lp;
+    const int* ub        = ua + lp;
+    const uint8_t* ma    = umask + static_cast<int64_t>(2 * p) * lp;
+    const uint8_t* mb    = ma + lp;
+    const int la         = min(max(ulen[2 * p], 0), lp), lb = min(max(ulen[2 * p + 1], 0), lp);
+    const uint8_t* bbits = reinterpret_cast<const uint8_t*>(bmap);
+    if(tid == 0)
+    {
+        dist[0] = la;
+        dist[1] = lb;
+        cnt[0]  = cnt[1] = cnt[2] = 0;
+    }
+    for(int w = tid; w < (num_kv + 3) / 4; w += BlockSize)
+        bmap[w] = 0;
+    for(int w = tid; w < (num_kv + 31) / 32; w += BlockSize)
+        amap[w] = 0;
+    __syncthreads();
+    // the distinct rows end where the rows stop increasing (a repeat is of a row already listed)
+    for(int i = 1 + tid; i < la; i += BlockSize)
+        if(ua[i] <= ua[i - 1])
+            atomicMin(&dist[0], i);
+    for(int j = 1 + tid; j < lb; j += BlockSize)
+        if(ub[j] <= ub[j - 1])
+            atomicMin(&dist[1], j);
+    __syncthreads();
+    const int da = dist[0], db = dist[1];
+    for(int j = tid; j < db; j += BlockSize)
+        if(static_cast<unsigned>(ub[j]) < static_cast<unsigned>(num_kv))
+            reinterpret_cast<uint8_t*>(bmap)[ub[j]] = mb[j];
+    for(int i = tid; i < da; i += BlockSize)
+        if(static_cast<unsigned>(ua[i]) < static_cast<unsigned>(num_kv))
+            atomicOr(&amap[ua[i] >> 5], 1u << (ua[i] & 31));
+    __syncthreads();
+    // entry c of the pair (a's la, then b's lb): its class (1 a's own, 3 shared, 2 b's own, 0 none:
+    // a shared row's b entry, or a row outside the pool), row and kernel 1's entries in a's / b's
+    // lists
+    auto entry = [&](int c, int& r, unsigned& ea, unsigned& eb) {
+        if(c < la)
+        {
+            r = ua[c];
+            if(static_cast<unsigned>(r) >= static_cast<unsigned>(num_kv))
+                return 0;
+            const unsigned m = c < da ? bbits[r] : 0;
+            ea               = static_cast<unsigned>(r) | static_cast<unsigned>(ma[c]) << kRowBits;
+            eb               = static_cast<unsigned>(r) | m << kRowBits;
+            return m ? 3 : 1;
+        }
+        const int j = c - la;
+        r           = ub[j];
+        if(static_cast<unsigned>(r) >= static_cast<unsigned>(num_kv) ||
+           (j < db && amap[r >> 5] >> (r & 31) & 1))
+            return 0;
+        eb = static_cast<unsigned>(r) | static_cast<unsigned>(mb[j]) << kRowBits;
+        return 2;
+    };
+    int n1 = 0, n3 = 0, n2 = 0;
+    for(int c = tid; c < la + lb; c += BlockSize)
+    {
+        int r;
+        unsigned ea, eb;
+        const int k = entry(c, r, ea, eb);
+        n1 += k == 1;
+        n3 += k == 3;
+        n2 += k == 2;
+    }
+    atomicAdd(&cnt[0], n1);
+    atomicAdd(&cnt[1], n3);
+    atomicAdd(&cnt[2], n2);
+    __syncthreads();
+    const int A = cnt[0], S = cnt[1], B = cnt[2], na = A + S, nb = S + B, b0 = A / 64,
+              sh = A - 64 * b0, L1 = lp + 64;
+    int* const up = uni + static_cast<int64_t>(p) * union_stride;
+    int* const pa = rows1 + static_cast<int64_t>(2 * p) * L1;
+    int* const pb = pa + L1;
+    // rounds of BlockSize entries: each class's slots follow the previous rounds'
+    constexpr uint64_t kField = (1 << 21) - 1; // the counts at bits 0, 21 and 42
+    int o1 = 0, o3 = A, o2 = na;
+    for(int c0 = 0; c0 < la + lb; c0 += BlockSize)
+    {
+        int r = 0;
+        unsigned ea = 0, eb = 0;
+        const int k = c0 + tid < la + lb ? entry(c0 + tid, r, ea, eb) : 0;
+        uint64_t end, all;
+        scan_t().inclusive_scan(uint64_t(k == 1) | uint64_t(k == 3) << 21 | uint64_t(k == 2) << 42,
+                                end,
+                                all,
+                                storage);
+        if(k)
+        {
+            const int q = k == 1   ? o1 + static_cast<int>(end & kField) - 1
+                          : k == 3 ? o3 + static_cast<int>(end >> 21 & kField) - 1
+                                   : o2 + static_cast<int>(end >> 42) - 1;
+            up[q] = r;
+            if(k != 2)
+                pa[q] = static_cast<int>(ea);
+            if(k != 1)
+                pb[q - 64 * b0] = static_cast<int>(eb);
+        }
+        o1 += static_cast<int>(all & kField);
+        o3 += static_cast<int>(all >> 21 & kField);
+        o2 += static_cast<int>(all >> 42);
+        __syncthreads(); // the scan's storage is reused
+    }
+    const int fa = la ? ua[0] : lb ? ub[0] : 0, fb = lb ? ub[0] : fa, blen = nb ? sh + nb : 0;
+    for(int s = tid; s < L1; s += BlockSize)
+    {
+        if(s >= na)
+            pa[s] = fa;
+        if(s < sh || s >= sh + nb)
+            pb[s] = fb;
+    }
+    for(int s = na + B + tid; s < union_stride; s += BlockSize)
+        up[s] = -1;
+    if(tid)
+        return;
+    lens1[2 * p]     = max((na + 63) & ~63, 64);
+    lens1[2 * p + 1] = max((blen + 63) & ~63, 64);
+    meta[p]          = make_int4((na + 63) / 64, 0, b0, (blen + 63) / 64);
+}
+
 } // namespace
 
 int sparse_mla_bwd_pair_prepass(int64_t topk,
@@ -349,5 +501,40 @@ int sparse_mla_bwd_pair_prepass(int64_t topk,
         pick(std::integral_constant<int, 1>{});
     else
         pick(std::integral_constant<int, 2>{});
+    return static_cast<int>(hipGetLastError());
+}
+
+int sparse_mla_bwd_union_pairs(int64_t uidx,
+                               int64_t umask,
+                               int64_t ulen,
+                               int n_items,
+                               int lp,
+                               int num_kv,
+                               int64_t rows1,
+                               int64_t lens1,
+                               int64_t uni,
+                               int64_t meta,
+                               int union_stride,
+                               int64_t stream)
+{
+    if(n_items < 2 || n_items % 2 || lp < 64 || lp % 64 || num_kv < 1 || num_kv > kUnionKvMax ||
+       union_stride < 2 * lp)
+        return SPARSE_MLA_BWD_ERR_ARGS;
+    hipLaunchKernelGGL(union_pairs_kernel<1024>,
+                       dim3(n_items / 2),
+                       dim3(1024),
+                       0,
+                       reinterpret_cast<hipStream_t>(static_cast<intptr_t>(stream)),
+                       reinterpret_cast<const int*>(uidx),
+                       reinterpret_cast<const uint8_t*>(umask),
+                       reinterpret_cast<const int*>(ulen),
+                       n_items,
+                       lp,
+                       num_kv,
+                       union_stride,
+                       reinterpret_cast<int*>(rows1),
+                       reinterpret_cast<int*>(lens1),
+                       reinterpret_cast<int*>(uni),
+                       reinterpret_cast<int4*>(meta));
     return static_cast<int>(hipGetLastError());
 }

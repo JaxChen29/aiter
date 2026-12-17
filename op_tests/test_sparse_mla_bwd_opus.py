@@ -16,11 +16,12 @@ rotated input copies (cold caches). ``TFLOPS`` counts the GEMM work of every slo
 an fp32 per-token reference. ``--stages`` adds the time of each stage (dq / csr / dkv_partial / dkv_reduce)
 from CUDA events around it (medians of 7 warm calls on one input set).
 
-``grads`` (``--cases``): small shapes with the head counts of the models (GLM-5.3 at TP2 and TP1,
-Kimi-K3.1 at TP1, TP2, TP4 and TP8, DeepSeek-V4), a rope-free case, an attention sink, padding
-heads, several chunks, a top-k that is not a multiple of 64 and rows that are mostly -1. dQ, dKV
-and d_sink against autograd through the fp32 reference, also the 64-column rope tail of dQ and
-dKV alone, so that the latent cannot hide it; a second call must give bitwise the same results.
+``grads`` (``--cases``): small shapes with the head counts of the models (GLM-5.3 at TP1, TP2, TP4
+and TP8, Kimi-K3.1 at TP1, TP2, TP4 and TP8, the last also with an even count of union items,
+DeepSeek-V4), a rope-free case, an attention sink, padding heads, several chunks, a top-k that is
+not a multiple of 64 and rows that are mostly -1. dQ, dKV and d_sink against autograd through the
+fp32 reference, also the 64-column rope tail of dQ and dKV alone, so that the latent cannot hide
+it; a second call must give bitwise the same results.
 
 ``checks`` (``--checks``):
   reference   ``sparse_mla_ref`` equals ``sparse_mla_dsv4_ref`` when V is as wide as K
@@ -199,6 +200,11 @@ GRAD_CASES = {
     "chunks": Case(T=150, H=64, topk=256, npool=100, num_chunks=4),
     "topk-tail": Case(T=64, H=32, topk=100),
     "mostly-masked": Case(T=64, H=96, topk=512, npool=512, invalid=0.95),
+    # union items at H 16, and at H 8 / 12 even item counts with a short last item, so that
+    # AITER_OPUS_V2=1 pairs them
+    "glm53-tp4": Case(T=128, H=16, topk=128),
+    "glm53-tp8": Case(T=124, H=8, topk=256, npool=128),
+    "k31-tp8-pairs": Case(T=68, H=12, topk=128),
 }
 
 
