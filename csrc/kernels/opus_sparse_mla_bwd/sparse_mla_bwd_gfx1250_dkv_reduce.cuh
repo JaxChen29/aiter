@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 //
-// dkv_reduce (K3) on gfx1250: the merge-path sums of sparse_mla_bwd_gfx950_dkv_reduce.cuh (same
-// slicing, so the host's workspace sizes are the same) with wave32 lanes.  A wave sums a KV row's
-// partial rows in row order; lane L owns the fp32x4 entries 2 L, 2 L + 1, 64 + 2 L, 65 + 2 L of the
-// row (floats 4 e .. 4 e + 3), and with Q/K 576 lanes 0..7 also 128 + 2 L, 129 + 2 L: for bf16
-// partial rows, the 16 B chunks L, 32 + L and 64 + L.
+// dkv_reduce (K3) on gfx1250: the merge-path sums of sparse_mla_bwd_gfx950_dkv_reduce.cuh with
+// wave32 lanes.  A wave sums a KV row's partial rows in row order; lane L owns the fp32x4 entries
+// 2 L, 2 L + 1, 64 + 2 L, 65 + 2 L of the row (floats 4 e .. 4 e + 3), and with Q/K 576 lanes 0..7
+// also 128 + 2 L, 129 + 2 L: for bf16 partial rows, the 16 B chunks L, 32 + L and 64 + L.  The
+// waves' slice points come from dkv_reduce_part_kernel, and the last slices go to quarter-size
+// CTAs (reduce_point).
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 
@@ -18,6 +19,27 @@ constexpr int REDUCE_SNAP = 128;
 // and with 16-wave CTAs its CTAs all ran at once, so that the slowest one set the time
 constexpr int REDUCE_WAVES = 4, REDUCE_CTA_ITEMS = REDUCE_WAVES * REDUCE_WAVE_ITEMS;
 static_assert(REDUCE_SNAP < REDUCE_WAVE_ITEMS, "REDUCE_SNAP: the boundaries must stay ordered");
+// The last items, up to REDUCE_TAIL_CTAS * REDUCE_TAIL_ITEMS, go to quarter-size CTAs, so that the
+// grid's last round drains in a quarter of the time.
+constexpr int REDUCE_TAIL_CTAS = 1024, REDUCE_TAIL_ITEMS = REDUCE_CTA_ITEMS / 4;
+
+// The slices of T merge items: reduce_bulk(T) full CTAs, then quarter CTAs; reduce_ncta(T) CTAs.
+__host__ __device__ inline long reduce_bulk(long T) {
+    constexpr long TAIL = (long)REDUCE_TAIL_CTAS * REDUCE_TAIL_ITEMS;
+    return (T - (T < TAIL ? T : TAIL)) / REDUCE_CTA_ITEMS;
+}
+__host__ __device__ inline long reduce_ncta(long T) {
+    const long nb = reduce_bulk(T);
+    return nb + (T - nb * REDUCE_CTA_ITEMS + REDUCE_TAIL_ITEMS - 1) / REDUCE_TAIL_ITEMS;
+}
+// slice point i: the start of wave i % REDUCE_WAVES of CTA i / REDUCE_WAVES (at most T)
+__host__ __device__ inline long reduce_point(long i, long T) {
+    const long c = i / REDUCE_WAVES, w = i % REDUCE_WAVES, nb = reduce_bulk(T);
+    const long d = c < nb ? c * REDUCE_CTA_ITEMS + w * REDUCE_WAVE_ITEMS
+                          : nb * REDUCE_CTA_ITEMS + (c - nb) * REDUCE_TAIL_ITEMS +
+                                w * (REDUCE_TAIL_ITEMS / REDUCE_WAVES);
+    return d < T ? d : T;
+}
 
 // the lane's entries of a row: a = 2 L, 2 L + 1; b = 64 + 2 L, 65 + 2 L; t = 128 + 2 L, 129 + 2 L
 struct row_part {
@@ -27,92 +49,21 @@ template<class T>
 __device__ __forceinline__ bool tail_lane(int L) {
     return T::QK_DIM > 512 && L < 8;
 }
+// s[j] += v[j] with one v_fma_mix_f32_bf16 an element (v * 1.0 + s, rounded once as an add): one
+// VALU op an element, where unpacking the pairs and adding took one and a half
 __device__ __forceinline__ void add8(float (&s)[8], const bf16x8_t& v) {
+    const i32x4_t u = __builtin_bit_cast(i32x4_t, v);   // element 2 i in the low half of dword i
 #pragma unroll
-    for (int j = 0; j < 8; ++j) s[j] += (float)v[j];
-}
-// Sum of one KV row's bf16 partial rows [e0, e1) in row order.  Groups of 8 rows: lane L reads
-// chunks L and 32 + L of each row (512 B an instruction), and chunk 64 + L % 8 of rows L / 8 and
-// 4 + L / 8; the tail chunks are summed per lane, then over the 4 lanes of a chunk.  A load is a
-// wave-uniform row base plus the lane's fixed offset (the row and chunk parts immediates), and
-// the next group's loads go out before a group is summed: a 64-bit address per load waited for
-// the loads before it (s_wait_xcnt), and summing a group before loading the next left 18 loads a
-// wave in flight.
-template<class T>
-__device__ __forceinline__ void reduce_row_sum(const bf16x8_t* src, int e0, int e1, int L,
-                                               row_part& r) {
-    constexpr bool TAIL = T::QK_DIM > 512;
-    constexpr int RB = T::ROW_CHUNKS * 16;   // bytes of a partial row
-    const char* s = reinterpret_cast<const char*>(src);
-    const unsigned oa = 16 * L, ot = L / 8 * RB + 16 * (64 + L % 8);
-    auto ld = [&](int row, unsigned off) {
-        return __builtin_nontemporal_load(
-            reinterpret_cast<const bf16x8_t*>(s + (long)row * RB + off));
-    };
-    struct group {
-        bf16x8_t va[8], vb[8], vt[2];
-    };
-    auto load = [&](int e, group& g) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            g.va[i] = ld(e, i * RB + oa);
-            g.vb[i] = ld(e, i * RB + 512 + oa);
-        }
-        if constexpr (TAIL) {
-            g.vt[0] = ld(e, ot);
-            g.vt[1] = ld(e, 4 * RB + ot);
-        }
-    };
-    float a[8] = {}, b[8] = {}, t[8] = {};
-    auto add = [&](const group& g) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            add8(a, g.va[i]);
-            add8(b, g.vb[i]);
-        }
-        if constexpr (TAIL) {
-            add8(t, g.vt[0]);
-            add8(t, g.vt[1]);
-        }
-    };
-    const int ng = (e1 - e0) / 8;
-    int e = e0;
-    group g0, g1;
-    if (ng > 0) load(e, g0);
-    for (int k = 0; k < ng; k += 2) {
-        if (k + 1 < ng) load(e + 8, g1);
-        add(g0);
-        e += 8;
-        if (k + 1 == ng) break;
-        if (k + 2 < ng) load(e + 8, g0);
-        add(g1);
-        e += 8;
+    for (int i = 0; i < 4; ++i) {
+        asm("v_fma_mix_f32_bf16 %0, %1, 1.0, %0 op_sel_hi:[1,0,0]" : "+v"(s[2 * i]) : "v"(u[i]));
+        asm("v_fma_mix_f32_bf16 %0, %1, 1.0, %0 op_sel:[1,0,0] op_sel_hi:[1,0,0]"
+            : "+v"(s[2 * i + 1])
+            : "v"(u[i]));
     }
-    const int rem = e1 - e;   // 0 .. 7 rows left
-#pragma unroll
-    for (int i = 0; i < 7; ++i)
-        if (i < rem) {
-            add8(a, ld(e, i * RB + oa));
-            add8(b, ld(e, i * RB + 512 + oa));
-        }
-    if constexpr (TAIL) {
-        if (L / 8 < rem) add8(t, ld(e, ot));
-        if (4 + L / 8 < rem) add8(t, ld(e, 4 * RB + ot));
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            t[j] += opus::shfl(t[j], L ^ 8, WAVE);
-            t[j] += opus::shfl(t[j], L ^ 16, WAVE);
-        }
-    }
-    r.a0 = fp32x4_t{a[0], a[1], a[2], a[3]};
-    r.a1 = fp32x4_t{a[4], a[5], a[6], a[7]};
-    r.b0 = fp32x4_t{b[0], b[1], b[2], b[3]};
-    r.b1 = fp32x4_t{b[4], b[5], b[6], b[7]};
-    r.t0 = fp32x4_t{t[0], t[1], t[2], t[3]};
-    r.t1 = fp32x4_t{t[4], t[5], t[6], t[7]};
 }
-// Full-fp32 mode: the same over fp32 partial rows (entry e of row i = src[NC i + e]).  Groups of 4
-// rows; the tail entries 128 + 2 (L % 8), + 1 of row L / 8, summed over the 4 lanes of an entry.
+// Full-fp32 mode: the sum of one KV row's fp32 partial rows [e0, e1) in row order (entry e of row
+// i = src[NC i + e]).  Groups of 4 rows; the tail entries 128 + 2 (L % 8), + 1 of row L / 8,
+// summed over the 4 lanes of an entry.
 template<class T>
 __device__ __forceinline__ void reduce_row_sum_f32(const fp32x4_t* src, int e0, int e1, int L,
                                                    row_part& r) {
@@ -207,64 +158,65 @@ __device__ __forceinline__ int merge_path_search(const int* row_ptr, int R, int 
     }
     return lo;
 }
-// as on gfx950: a slice boundary within REDUCE_SNAP entries of its row's start moves to that start
+// as on gfx950: a slice boundary within snap entries of its row's start moves to that start
 __device__ __forceinline__ void merge_path_point(const int* row_ptr, int R, int N, int d, int L,
-                                                 int& x, int& y) {
+                                                 int& x, int& y, int snap) {
     x = merge_path_search(row_ptr, R, N, d, L);
     y = d - x;
     if (x < R) {
-        const int rb = row_ptr[x];
-        if (y - rb <= REDUCE_SNAP) y = rb;
+        const int rb = min(max(row_ptr[x], 0), N);
+        if (y - rb <= snap) y = rb;
     }
 }
+// The npts slice points (x, y) of the CSR's R + N merge items, N = row_ptr[R] clamped to cap (the
+// partial rows' capacity), one wave a point; in quarter-size CTAs a boundary snaps within half a
+// wave's items.
+__global__ __launch_bounds__(128) void dkv_reduce_part_kernel(const int* row_ptr, int R, int cap,
+                                                              int npts, int2* part) {
+    const int i = opus::block_id_x() * 4 +
+                  __builtin_amdgcn_readfirstlane(opus::thread_id_x() / WAVE),
+              L = opus::thread_id_x() % WAVE;
+    if (i >= npts) return;
+    const int N = min(max(row_ptr[R], 0), cap);
+    int x, y;
+    const long T = (long)R + N;
+    const bool tail = i / REDUCE_WAVES >= reduce_bulk(T);
+    merge_path_point(row_ptr, R, N, (int)reduce_point(i, T), L, x, y,
+                     tail ? REDUCE_TAIL_ITEMS / REDUCE_WAVES / 2 : REDUCE_SNAP);
+    if (L == 0) part[i] = make_int2(x, y);
+}
+// CTA c of ncta sums the slices between points part[REDUCE_WAVES c] .. part[REDUCE_WAVES (c + 1)];
+// N = row_ptr[R] is clamped to cap and the row_ptr values read to [0, N].
 // piece[2 c] / piece[2 c + 1]: CTA c's first / last piece; meta[2 c] = row of the last piece or
 // -1; meta[2 c + 1] = the first piece: 0 none, 1 the row goes on past the CTA, 2 it ends in the
 // CTA.
 template<class T, bool F32>
 __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
     const void* partial, const int* row_ptr, float* dkv, int dkv_stride, bf16_t* out16, int R,
-    fp32x4_t* piece, int* meta) {
+    fp32x4_t* piece, int* meta, int cap, const int2* part, int ncta) {
     constexpr int NE = T::QK_DIM / 4;
     __shared__ fp32x4_t stage[REDUCE_STAGE_ROWS][NE];
     __shared__ fp32x4_t wp[REDUCE_WAVES][2][NE];
     __shared__ int sx[REDUCE_WAVES + 1], sy[REDUCE_WAVES + 1], sfl[REDUCE_WAVES];
     const int w = __builtin_amdgcn_readfirstlane(opus::thread_id_x() / WAVE),
               L = opus::thread_id_x() % WAVE, c = opus::block_id_x();
-    const int N = row_ptr[R];
-    const long tot = (long)R + N, d0 = (long)c * REDUCE_CTA_ITEMS;
-    if (d0 >= tot) {   // past the end (the grid is sized for the capacity)
-        if (opus::thread_id_x() == 0) {
-            meta[2 * c] = -1;
-            meta[2 * c + 1] = 0;
-        }
-        return;
-    }
-    {
-        int xw, yw;
-        merge_path_point(row_ptr, R, N, (int)min(d0 + (long)w * REDUCE_WAVE_ITEMS, tot), L, xw, yw);
-        if (L == 0) {
-            sx[w] = xw;
-            sy[w] = yw;
-        }
-        if (w == REDUCE_WAVES - 1) {
-            int xe, ye;
-            merge_path_point(row_ptr, R, N, (int)min(d0 + REDUCE_CTA_ITEMS, tot), L, xe, ye);
-            if (L == 0) {
-                sx[REDUCE_WAVES] = xe;
-                sy[REDUCE_WAVES] = ye;
+    const int N = min(max(row_ptr[R], 0), cap);
+    if (c >= ncta) return;   // past the points
+    if (L == 0) {   // the wave's points, clamped like a search's
+        static_for<2>([&](auto kc) {
+            constexpr int k = decltype(kc)::value;
+            if (k == 0 || w == REDUCE_WAVES - 1) {
+                const int2 q = part[c * REDUCE_WAVES + w + k];
+                sx[w + k] = min(max(q.x, 0), R);
+                sy[w + k] = min(max(q.y, 0), N);
             }
-        }
+        });
     }
     __syncthreads();
     const int xs = sx[w], ys = sy[w], xe = sx[w + 1], ye = sy[w + 1];
     const int x0 = sx[0], y0 = sy[0], x1 = sx[REDUCE_WAVES], y1 = sy[REDUCE_WAVES];
     // the first row that begins in this CTA
     const int rs = (x0 < R && row_ptr[x0] < y0) ? x0 + 1 : x0;
-    auto sum = [&](int e0, int e1, row_part& v) {
-        if constexpr (F32)
-            reduce_row_sum_f32<T>(reinterpret_cast<const fp32x4_t*>(partial), e0, e1, L, v);
-        else reduce_row_sum<T>(reinterpret_cast<const bf16x8_t*>(partial), e0, e1, L, v);
-    };
     auto store = [&](int r, const row_part& v) {
         reduce_row_store<T>(r, L, v, dkv, dkv_stride, out16);
     };
@@ -276,12 +228,8 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
     };
     // phase A: the wave's row pieces (flags as on gfx950: 1 / 2 wp[w][0], 4 wp[w][1])
     int fl = 0;
-    for (int r = xs; r <= xe && r < R; ++r) {
-        const int rb = row_ptr[r], ends = r < xe;
-        const int e0 = max(rb, ys), e1 = ends ? row_ptr[r + 1] : ye;
-        if (!ends && rb >= ye) break;   // the row at the wave's end point has not begun
-        row_part v;
-        sum(e0, e1, v);
+    // a row piece: rb the row's first entry, ends: the row ends in this wave
+    auto piece_out = [&](int r, int rb, int ends, const row_part& v) {
         if (rb < ys) {
             reduce_part_put<T>(wp[w][0], L, v);
             fl = ends ? 3 : 1;
@@ -289,6 +237,124 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
         else {
             reduce_part_put<T>(wp[w][1], L, v);
             fl |= 4;
+        }
+    };
+    if constexpr (!F32) {
+        // bf16 partial rows: the wave's slice is one stream of 8-row groups, each loaded a group
+        // ahead of its sum whatever rows it holds; a row that ends inside a group is closed there
+        // and the next one opens, so the loads don't wait at a row's start or end.  Lane L reads
+        // chunks L and 32 + L of each row (512 B an instruction) and chunk 64 + L % 8 of rows L / 8
+        // and 4 + L / 8, from a wave-uniform row base plus immediates.  A row's entries are summed
+        // in order, the tail chunks over 4 lanes by group position.
+        constexpr int RB = T::ROW_CHUNKS * 16;   // bytes of a partial row
+        constexpr bool TAIL = T::QK_DIM > 512;
+        const char* src = reinterpret_cast<const char*>(partial);
+        const unsigned oa = 16 * L, ot = L / 8 * RB + 16 * (64 + L % 8);
+        struct group {
+            bf16x8_t va[8], vb[8], vt[2];
+        };
+        auto ld = [&](const char* base, unsigned off) {
+            return __builtin_nontemporal_load(reinterpret_cast<const bf16x8_t*>(base + off));
+        };
+        auto load = [&](int e, group& g) {
+            if (e + 8 <= N) {   // a wave-uniform row base plus immediates
+                const char* base = src + (long)e * RB;
+                static_for<8>([&](auto ic) {
+                    constexpr int i = decltype(ic)::value;
+                    g.va[i] = ld(base, i * RB + oa);
+                    g.vb[i] = ld(base, i * RB + 512 + oa);
+                });
+                if constexpr (TAIL) {
+                    g.vt[0] = ld(base, ot);
+                    g.vt[1] = ld(base, 4 * RB + ot);
+                }
+            } else {   // the last entries: rows past N read row N - 1 (never summed)
+                static_for<8>([&](auto ic) {
+                    constexpr int i = decltype(ic)::value;
+                    const char* base = src + (long)min(e + i, N - 1) * RB;
+                    g.va[i] = ld(base, oa);
+                    g.vb[i] = ld(base, 512 + oa);
+                });
+                if constexpr (TAIL) {
+                    g.vt[0] = ld(src + (long)min(e + L / 8, N - 1) * RB, 16 * (64 + L % 8));
+                    g.vt[1] = ld(src + (long)min(e + 4 + L / 8, N - 1) * RB, 16 * (64 + L % 8));
+                }
+            }
+        };
+        float a[8] = {}, b[8] = {}, t[8] = {};
+        auto close = [&](int r, int rb) {
+            if constexpr (TAIL) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    t[j] += opus::shfl(t[j], L ^ 8, WAVE);
+                    t[j] += opus::shfl(t[j], L ^ 16, WAVE);
+                }
+            }
+            const row_part v{fp32x4_t{a[0], a[1], a[2], a[3]}, fp32x4_t{a[4], a[5], a[6], a[7]},
+                             fp32x4_t{b[0], b[1], b[2], b[3]}, fp32x4_t{b[4], b[5], b[6], b[7]},
+                             fp32x4_t{t[0], t[1], t[2], t[3]}, fp32x4_t{t[4], t[5], t[6], t[7]}};
+            piece_out(r, rb, r < xe, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) a[j] = b[j] = t[j] = 0.f;
+        };
+        // row ends from a window of 32 row_ptr values (lane l: row wb + l's end); the wave's last
+        // row ends at ye
+        int wb = xs, rpv = row_ptr[min(xs + 1 + L, R)];
+        auto end_of = [&](int r) {
+            if (r >= xe) return ye;
+            if (r - wb >= 32) {
+                wb = r;
+                rpv = row_ptr[min(r + 1 + L, R)];
+            }
+            return min(max(__builtin_amdgcn_readlane(rpv, r - wb), 0), N);
+        };
+        if (xs < R) {
+            int r = xs, rb = min(max(row_ptr[xs], 0), N), re = end_of(xs);
+            auto consume = [&](const group& g, int e) {
+                static_for<8>([&](auto ic) {
+                    constexpr int i = decltype(ic)::value;
+                    if (e + i < ye) {
+                        while (e + i == re) {   // rows ending here (empty ones too)
+                            close(r, rb);
+                            ++r;
+                            rb = re;
+                            re = end_of(r);
+                        }
+                        add8(a, g.va[i]);
+                        add8(b, g.vb[i]);
+                        if constexpr (TAIL)
+                            if (L / 8 == i % 4) add8(t, g.vt[i / 4]);
+                    }
+                });
+            };
+            group g0, g1;
+            int e = ys;
+            if (e < ye) load(e, g0);
+            while (e < ye) {
+                if (e + 8 < ye) load(e + 8, g1);
+                consume(g0, e);
+                e += 8;
+                if (e >= ye) break;
+                if (e + 8 < ye) load(e + 8, g0);
+                consume(g1, e);
+                e += 8;
+            }
+            // the rows ending at ye, and the wave's end row if it began here
+            for (; r < R && r <= xe; ++r) {
+                if (r == xe && rb >= ye) break;
+                close(r, rb);
+                rb = re;
+                re = end_of(r + 1);
+            }
+        }
+    } else {
+        for (int r = xs; r <= xe && r < R; ++r) {
+            const int rb = min(max(row_ptr[r], 0), N), ends = r < xe;
+            const int e0 = max(rb, ys), e1 = ends ? min(max(row_ptr[r + 1], e0), N) : ye;
+            if (!ends && rb >= ye) break;   // the row at the wave's end point has not begun
+            row_part v;
+            reduce_row_sum_f32<T>(reinterpret_cast<const fp32x4_t*>(partial), e0, e1, L, v);
+            piece_out(r, rb, ends, v);
         }
     }
     if (L == 0) sfl[w] = fl;
@@ -335,14 +401,14 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
 template<class T>
 __global__ __launch_bounds__(128) void dkv_reduce_fix_kernel(const int* meta, const fp32x4_t* piece,
                                                              int ncta, float* dkv, int dkv_stride,
-                                                             bf16_t* out16) {
+                                                             bf16_t* out16, int R) {
     constexpr int NE = T::QK_DIM / 4;
     const int c = opus::block_id_x() * 4 +
                   __builtin_amdgcn_readfirstlane(opus::thread_id_x() / WAVE),
               L = opus::thread_id_x() % WAVE;
     if (c >= ncta) return;
     const int r = meta[2 * c];
-    if (r < 0) return;
+    if (r < 0 || r >= R) return;
     row_part v = row_part{};
     reduce_part_add<T>(piece + (long)(2 * c + 1) * NE, L, v);
     for (int u = c + 1; u < ncta; ++u) {

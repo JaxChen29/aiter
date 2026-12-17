@@ -113,8 +113,15 @@ int dkv_partial_launch(const sparse_mla_bwd_dkv_partial_kargs& kargs, int seg, h
     return (int)hipGetLastError();
 }
 
+// The grid for up to n_entries partial rows: fewer rows can take up to 3 CTAs more (where a full
+// CTA replaces four quarter-size ones, reduce_ncta drops by 3); the CTAs past the slices are empty.
 int64_t reduce_ctas(int64_t n_entries, int num_kv) {
-    return ((int64_t)num_kv + n_entries + g1250::REDUCE_CTA_ITEMS - 1) / g1250::REDUCE_CTA_ITEMS;
+    return g1250::reduce_ncta(num_kv + n_entries) + 3;
+}
+
+// the slice points (int2, dkv_reduce_part_kernel) a reduce reads
+int64_t reduce_points(int64_t n_entries, int num_kv) {
+    return reduce_ctas(n_entries, num_kv) * g1250::REDUCE_WAVES + 1;
 }
 
 template<class T>
@@ -130,15 +137,23 @@ int dkv_reduce_launch(const void* partial, const int* row_ptr, float* dkv, int d
     float* out = accumulate ? sums : dkv;
     const int out_stride = accumulate ? T::QK_DIM : dkv_stride;
     bf16_t* out16 = accumulate ? nullptr : dkv_bf16;
+    // the slice points after the row sums
+    int2* part = reinterpret_cast<int2*>(sums + (long)num_kv * T::QK_DIM);
+    const int npts = (int)reduce_points(n_entries, num_kv), cap = (int)n_entries;
+    hipLaunchKernelGGL(g1250::dkv_reduce_part_kernel, dim3((npts + 3) / 4), dim3(128), 0, s,
+                       row_ptr, num_kv, cap, npts, part);
     const dim3 block(g1250::WAVE * g1250::REDUCE_WAVES);
     if (partial_f32)
         hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, true>), dim3(ncta), block, 0, s, partial,
-                           row_ptr, out, out_stride, out16, num_kv, piece, meta);
+                           row_ptr, out, out_stride, out16, num_kv, piece, meta, cap,
+                           (const int2*)part, ncta);
     else
         hipLaunchKernelGGL((g1250::dkv_reduce_kernel<T, false>), dim3(ncta), block, 0, s, partial,
-                           row_ptr, out, out_stride, out16, num_kv, piece, meta);
+                           row_ptr, out, out_stride, out16, num_kv, piece, meta, cap,
+                           (const int2*)part, ncta);
     hipLaunchKernelGGL((g1250::dkv_reduce_fix_kernel<T>), dim3((ncta + 3) / 4), dim3(128), 0, s,
-                       (const int*)meta, (const fp32x4_t*)piece, ncta, out, out_stride, out16);
+                       (const int*)meta, (const fp32x4_t*)piece, ncta, out, out_stride, out16,
+                       num_kv);
     if (accumulate)
         hipLaunchKernelGGL((g1250::dkv_reduce_add_kernel<T>),
                            dim3((num_kv * (T::QK_DIM / 8) + 255) / 256), dim3(256), 0, s,
@@ -349,7 +364,9 @@ int sparse_mla_bwd_dkv_partial_seg(int64_t q, int64_t dout, int64_t p, int64_t d
 int64_t sparse_mla_bwd_dkv_reduce_ws_rows(int64_t n_entries, int num_kv, int qk_dim) {
     if (qk_dim != 576 && qk_dim != 512) return SPARSE_MLA_BWD_ERR_QK_DIM;
     const int64_t ncta = reduce_ctas(n_entries, num_kv);
-    return 2 * ncta + (2 * ncta + qk_dim - 1) / qk_dim + num_kv;   // pieces, meta, the row sums
+    // pieces, meta, the row sums, the slice points
+    return 2 * ncta + (2 * ncta + qk_dim - 1) / qk_dim + num_kv +
+           (2 * reduce_points(n_entries, num_kv) + qk_dim - 1) / qk_dim;
 }
 
 int sparse_mla_bwd_dkv_reduce(int64_t partial, int64_t row_ptr, int64_t dkv, int64_t dkv_bf16,
