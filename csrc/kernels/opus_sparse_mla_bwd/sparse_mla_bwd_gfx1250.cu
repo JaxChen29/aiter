@@ -20,6 +20,7 @@
 #include "sparse_mla_bwd_gfx1250_csr.cuh"
 #include "sparse_mla_bwd_gfx950_dsink.cuh"
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
+#include "sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh"
 #include "sparse_mla_bwd_gfx1250_dkv_reduce.cuh"
 #include "sparse_mla_bwd_gfx1250_dq.cuh"
 #include "sparse_mla_bwd_gfx1250_union.cuh"
@@ -414,6 +415,38 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
     else
         hipLaunchKernelGGL((g1250::dkv_partial_kernel<d576_t, 96, 2, false, 64>),
                            dim3(num_tokens), dim3(128), 0, s, kargs, seg);
+    return (int)hipGetLastError();
+}
+
+// v2's dkv_partial (Q/K 576, bf16 partial rows) on pairs of the asm kernel 1's lists in the group
+// layout: unit u (num_tokens / seg of them) is a pair of lists over its union of seg x topk slots
+// (dest from u seg topk; -1: trash), meta[u] = (a_blk, 0, b0, b_blk); list t's RF records at
+// (2 u + t) topk_tok 64 heads, its record block r is union block r (t = 0) or b0 + r; the unit's
+// q / do rows from u q_rows, list 1's from row b_row (rows past 64 + b_row are not read).
+int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                  int64_t partial, int64_t trash, int num_tokens, int topk, int seg,
+                                  int64_t meta, int topk_tok, int q_rows, int b_row,
+                                  int64_t stream) {
+    if (seg < 1 || num_tokens < seg || num_tokens % seg || topk < 64 || topk % 64 ||
+        topk_tok < 64 || topk_tok % 64 || b_row < 1 || b_row > 64 || q_rows < b_row)
+        return SPARSE_MLA_BWD_ERR_ARGS;
+    const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
+                                                 ptr_of<const bf16_t>(dout),
+                                                 ptr_of<const bf16_t>(p),
+                                                 ptr_of<const bf16_t>(ds),
+                                                 ptr_of<const int>(dest),
+                                                 ptr_of<void>(partial),
+                                                 ptr_of<void>(trash),
+                                                 num_tokens,
+                                                 64 + b_row,
+                                                 topk,
+                                                 q_rows * 576,
+                                                 576,
+                                                 q_rows * 512,
+                                                 512};
+    hipLaunchKernelGGL(g1250::dkv_partial_grp_kernel<d576_t>, dim3(num_tokens / seg), dim3(256), 0,
+                       ptr_of<ihipStream_t>(stream), kargs, seg, ptr_of<const int4>(meta),
+                       topk_tok, b_row);
     return (int)hipGetLastError();
 }
 

@@ -439,6 +439,10 @@ def check_layouts():
         c = Case(T=96, H=H, topk=100, npool=32, d_rope=d_rope, has_sink=True)
         q, kv, do, sink, idx = make_inputs(c)
         num_kv, d_qk = kv.shape
+        # each row at most once in a token's top-k, as from an indexer: the CSR orders a row's
+        # repeats within a token by its LDS atomics, so their fp32 sums vary from call to call
+        rows = torch.rand((c.T, num_kv)).argsort(1)[:, : c.topk].int()
+        idx = torch.where(idx < 0, idx, rows).contiguous()
         o = torch.randn((c.T, H, D_V), dtype=torch.bfloat16)
         lse = torch.rand((c.T, H), dtype=torch.float32) * 4 + 8
         base = torch.randn((num_kv, d_qk), dtype=torch.float32)

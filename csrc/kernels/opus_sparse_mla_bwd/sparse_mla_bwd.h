@@ -78,6 +78,23 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
                                   int list_heads, int64_t stream);
 int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernarg,
                               int kernarg_bytes, int grid, int64_t stream);
+// gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS), with AITER_OPUS_V2=1: dkv_partial_v2 is the
+// dkv_partial of pairs of the asm kernel 1's lists over their unions in the group layout (meta
+// (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh), and pair_prepass
+// builds them (sparse_mla_bwd_gfx1250_pair.cu): pairs of items of item_tokens (1 or 2) tokens of
+// topk [num_tokens, topk_k <= 2048] (row stride topk_stride; num_tokens a multiple of 2
+// item_tokens) as rows1 [2 pairs, list_stride + 64] (list_stride = item_tokens topk_k rounded up
+// to 32; kernel 1's lists), lens1 [2 pairs], uni [pairs, union_stride] (>= 2 list_stride, a
+// multiple of 4) and meta [pairs] int4, rows1 and uni 16-byte aligned. A slot outside [0, num_kv)
+// is masked.
+int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds, int64_t dest,
+                                  int64_t partial, int64_t trash, int num_tokens, int topk, int seg,
+                                  int64_t meta, int topk_tok, int q_rows, int b_row,
+                                  int64_t stream);
+int sparse_mla_bwd_pair_prepass(int64_t topk, int num_tokens, int topk_k, int topk_stride,
+                                int num_kv, int item_tokens, int64_t rows1, int64_t lens1,
+                                int64_t uni, int64_t meta, int list_stride, int union_stride,
+                                int64_t stream);
 
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +
 // 1].  The transposition (num_kv <= 81600, tokens <= 65280) needs csr_ws_bytes of workspace; the

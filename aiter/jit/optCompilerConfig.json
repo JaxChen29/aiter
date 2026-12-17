@@ -1824,6 +1824,7 @@
     "module_sparse_mla_bwd_opus_gfx1250": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/opus_sparse_mla_bwd/sparse_mla_bwd_gfx1250.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/opus_sparse_mla_bwd/sparse_mla_bwd_gfx1250_pair.cu'",
             "f'{AITER_CSRC_DIR}/kernels/opus_sparse_mla_bwd/sparse_mla_bwd_pybind.cu'"
         ],
         "flags_extra_cc": [],

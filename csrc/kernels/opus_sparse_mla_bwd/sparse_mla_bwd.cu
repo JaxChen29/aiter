@@ -360,7 +360,8 @@ int sparse_mla_bwd_dsink(int64_t sink, int64_t lse, int64_t delta, int num_token
     return (int)hipGetLastError();
 }
 
-// Union items, the RF dkv_partial and the asm launches are gfx1250 only.
+// Union items, the RF dkv_partial, the asm launches, the v2 dkv_partial and its pair pre-pass are
+// gfx1250 only.
 int sparse_mla_bwd_union(int64_t, int, int, int, int, int, int64_t, int64_t, int64_t, int64_t) {
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
@@ -378,6 +379,14 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t, int64_t, int64_t, int64_t, int64_t, i
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
 int sparse_mla_bwd_asm_launch(const char*, const char*, int64_t, int, int, int64_t) {
+    return SPARSE_MLA_BWD_ERR_ARGS;
+}
+int sparse_mla_bwd_dkv_partial_v2(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                  int, int, int, int64_t, int, int, int, int64_t) {
+    return SPARSE_MLA_BWD_ERR_ARGS;
+}
+int sparse_mla_bwd_pair_prepass(int64_t, int, int, int, int, int, int64_t, int64_t, int64_t,
+                                int64_t, int, int, int64_t) {
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
 

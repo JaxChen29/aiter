@@ -1878,6 +1878,38 @@ namespace py = pybind11;
           py::arg("kernarg_bytes"),                 \
           py::arg("grid"),                          \
           py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_dkv_partial_v2",          \
+          &sparse_mla_bwd_dkv_partial_v2,           \
+          py::arg("q"),                             \
+          py::arg("dout"),                          \
+          py::arg("p"),                             \
+          py::arg("ds"),                            \
+          py::arg("dest"),                          \
+          py::arg("partial"),                       \
+          py::arg("trash"),                         \
+          py::arg("num_tokens"),                    \
+          py::arg("topk"),                          \
+          py::arg("seg"),                           \
+          py::arg("meta"),                          \
+          py::arg("topk_tok"),                      \
+          py::arg("q_rows"),                        \
+          py::arg("b_row"),                         \
+          py::arg("stream"));                       \
+    m.def("sparse_mla_bwd_pair_prepass",            \
+          &sparse_mla_bwd_pair_prepass,             \
+          py::arg("topk"),                          \
+          py::arg("num_tokens"),                    \
+          py::arg("topk_k"),                        \
+          py::arg("topk_stride"),                   \
+          py::arg("num_kv"),                        \
+          py::arg("item_tokens"),                   \
+          py::arg("rows1"),                         \
+          py::arg("lens1"),                         \
+          py::arg("uni"),                           \
+          py::arg("meta"),                          \
+          py::arg("list_stride"),                   \
+          py::arg("union_stride"),                  \
+          py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_reduce_ws_rows",      \
           &sparse_mla_bwd_dkv_reduce_ws_rows,       \
           py::arg("n_entries"),                     \
