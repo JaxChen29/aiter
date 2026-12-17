@@ -33,7 +33,9 @@ it; a second call must give bitwise the same results.
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
   chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
-              tokens (65280); explicit counts give near-equal chunks
+              tokens (65280), on the pair path (AITER_OPUS_V2=1) the union entries (twice
+              that), the CSR tokens and 4 GiB of kernel 1's records and q rows, two chunks at
+              least; explicit counts give near-equal chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
 Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 and gfx1250.
@@ -53,6 +55,7 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.opus.sparse_mla_bwd import (
     TOPK_ALIGN,
     _chunk_bounds,
+    _pairs,
     _sparse_mla_bwd_impl,
     sparse_mla_bwd,
 )
@@ -520,7 +523,8 @@ def check_indices():
 
 
 def check_chunks():
-    """Chunk bounds: the default count for (T, padded top-k), and near-equal explicit chunks."""
+    """Chunk bounds: the default count for (T, padded top-k) and on the pair path for (lists,
+    list entries), and near-equal explicit chunks."""
     want = {  # (T, topk): default chunks
         (17408, 2048): 4,
         (8705, 2048): 3,
@@ -535,6 +539,21 @@ def check_chunks():
         got = len(_chunk_bounds(T, topk, None)) - 1
         if got != n:
             failures.append(f"T={T} topk={topk}: {got} default chunks, want {n}")
+    # (lists, list entries): GLM-5 CP8 / CP4 / CP1, Kimi-M CP1, a chunk's q rows within 4 GiB,
+    # one pair
+    pairs = {
+        (8704, 2048): 2,
+        (8704, 4096): 2,
+        (8704, 6144): 4,
+        (6554, 4096): 2,
+        (400000, 64): 7,
+        (2, 64): 1,
+    }
+    for (lists, L), n in pairs.items():
+        plan = _pairs(lists, L, None)
+        got = plan and len(plan[2]) - 1
+        if got != n:
+            failures.append(f"{lists} lists of {L}: {got} pair chunks, want {n}")
     for T, n in ((100, 3), (5, 8)):
         b = _chunk_bounds(T, 64, n)
         sizes = [y - x for x, y in itertools.pairwise(b)]
@@ -545,7 +564,7 @@ def check_chunks():
             or max(sizes) - min(sizes) > 1
         ):
             failures.append(f"T={T} num_chunks={n}: bounds {b}")
-    return len(want) + 2, failures
+    return len(want) + len(pairs) + 2, failures
 
 
 CHECKS = {

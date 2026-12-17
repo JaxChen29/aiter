@@ -79,6 +79,12 @@ CSR_TOKENS_MAX = 255 * 256
 # TOPK_ALIGN), so that the workspace bound does not depend on the top-k: 4352 tokens at top-k 2048, 17408 at 512;
 # at most CSR_TOKENS_MAX tokens (the transposition CSR)
 CHUNK_ENTRIES_DEFAULT = 4352 * 2048
+# ... and on the pair path (AITER_OPUS_V2=1) the fewest chunks of at most this many union
+# entries, two at least, so that a chunk's kernel 1 runs beside the dkv stages of the one
+# before. It trades memory for speed: twice CHUNK_ENTRIES_DEFAULT doubles the partial rows'
+# workspace (GLM-5 CP4: 10.3 -> 20.5 GB) and takes 0.96-0.97 of the time at GLM-5 CP4 / CP1
+# and Kimi-M CP1 (4 -> 2, 7 -> 4 and 4 -> 2 chunks).
+PAIR_CHUNK_ENTRIES = 2 * CHUNK_ENTRIES_DEFAULT
 STRIDE_MAX = 2**31 - 1  # the kernels take strides as int32
 KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
@@ -819,16 +825,25 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
 def _pairs(n, L, num_chunks):
     """The asm kernel 1's n lists of at most L entries as pairs 2p, 2p + 1, whose unions in the
     group layout (U entries a pair, seg CSR segments of at most TOPK_MAX) the CSR and
-    dkv_partial_v2 take. Returns (U, seg, bounds), the bounds in lists of chunks of whole pairs, or
-    None: an odd n, or a chunk's records or q rows of 4 GiB or more (kernel 1's 32-bit
-    offsets)."""
+    dkv_partial_v2 take; num_chunks None: the fewest chunks within PAIR_CHUNK_ENTRIES union
+    entries, CSR_TOKENS_MAX CSR tokens and 4 GiB of records and of q rows, two at least. Returns
+    (U, seg, bounds), the bounds in lists of chunks of whole pairs, or None: an odd n, or a chunk's
+    records or q rows of 4 GiB or more (kernel 1's 32-bit offsets)."""
     if n % 2:
         return None
     seg = -(-2 * L // TOPK_MAX)
     U = -(-2 * L // (64 * seg)) * 64 * seg
+    list_bytes = max((L + 64) * 128, 64 * 1152)  # a list's records or q rows
+    if num_chunks is None:  # the most pairs a chunk
+        most = min(
+            PAIR_CHUNK_ENTRIES // U,
+            CSR_TOKENS_MAX // seg,
+            (2**32 - 1) // list_bytes // 2,
+        )
+        num_chunks = max(2, -(-(n // 2) // most))
     bounds = [2 * b for b in _chunk_bounds(n // 2, U, num_chunks, seg)]
     tc = max(b - a for a, b in itertools.pairwise(bounds))
-    if tc * max((L + 64) * 128, 64 * 1152) >= 2**32:
+    if tc * list_bytes >= 2**32:
         return None
     return U, seg, bounds
 
@@ -1341,9 +1356,11 @@ def sparse_mla_bwd(
             ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes, Hp = H rounded up to 16
             (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead of ``2 * D_qk`` for
             ``dkv_full_fp32``: at the default bound 10.6 GiB for D_qk 576 at H 32, 13.8 GiB at
-            H 128. More chunks save memory; fewer are faster. The chunking
-            changes the order of the dKV sums across chunks, so other counts give results
-            that differ in the last bits.
+            H 128. With AITER_OPUS_V2=1, pairs of the asm kernel 1's lists (H 64, 32, 12 and
+            8) take the fewest chunks of at most twice those entries (PAIR_CHUNK_ENTRIES), two
+            at least, and up to twice that workspace. More chunks save memory; fewer are
+            faster. The chunking changes the order of the dKV sums across chunks, so other
+            counts give results that differ in the last bits.
 
     Returns:
         ``(dq, dkv, d_sink)``. ``dq`` is [T, H, D_qk] bf16. ``dkv`` has the shape and dtype
