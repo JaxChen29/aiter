@@ -53,6 +53,7 @@ from aiter.benchmark_reporting import print_json_table
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.opus.sparse_mla_bwd import (
     TOPK_ALIGN,
+    _aligned,
     _chunk_bounds,
     _pairs,
     _sparse_mla_bwd_impl,
@@ -523,7 +524,8 @@ def check_indices():
 
 def check_chunks():
     """Chunk bounds: the default count for (T, padded top-k) and on the pair path for (lists,
-    list entries), and near-equal explicit chunks."""
+    list entries), near-equal explicit chunks, and the asm kernel 1's bounds at multiples of its
+    persistent grid."""
     want = {  # (T, topk): default chunks
         (17408, 2048): 4,
         (8705, 2048): 3,
@@ -563,7 +565,20 @@ def check_chunks():
             or max(sizes) - min(sizes) > 1
         ):
             failures.append(f"T={T} num_chunks={n}: bounds {b}")
-    return len(want) + len(pairs) + 2, failures
+    # (items, chunks, cap): bounds on a grid of 256 (GLM-5 CP2's union items), kept where a chunk
+    # would pass the cap or get less than a grid
+    grid = {
+        (8704, 4, 4096): [0, 2304, 4352, 6656, 8704],
+        (8704, 4, 2200): [0, 2176, 4352, 6528, 8704],
+        (600, 3, 4096): [0, 200, 400, 600],
+    }
+    for (T, n, cap), b in grid.items():
+        got = _aligned(_chunk_bounds(T, 64, n), 256, cap)
+        if got != b:
+            failures.append(
+                f"{T} items in {n} chunks, cap {cap}: bounds {got}, want {b}"
+            )
+    return len(want) + len(pairs) + len(grid) + 2, failures
 
 
 CHECKS = {
