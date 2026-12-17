@@ -382,7 +382,8 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t, int64_t, int64_t, int64_t, int64_t, i
 int sparse_mla_bwd_asm_launch(const char*, const char*, int64_t, int, int, int64_t) {
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
-int sparse_mla_bwd_k1_lists(int64_t, int64_t, int, int, int, int64_t, int64_t, int64_t, int64_t) {
+int sparse_mla_bwd_k1_lists(int64_t, int64_t, int, int, int, int64_t, int64_t, int64_t, int64_t,
+                            int64_t) {
     return SPARSE_MLA_BWD_ERR_ARGS;
 }
 int sparse_mla_bwd_dkv_partial_v2(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,

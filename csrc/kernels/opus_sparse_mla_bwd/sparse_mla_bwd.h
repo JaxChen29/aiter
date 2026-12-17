@@ -83,10 +83,11 @@ int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernar
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS): the asm kernel 1's lists in the pre-pass format
 // from the run's lists idx [n, width] int32 (top-k, or union lists with umask [n, width] uint8 and
 // their lens): rows [n, width] (a row outside [0, num_kv) becomes the list's first row, or 0, with
-// no bits), meta [n] int4 (the M96 kernel 1's tiles); umask 0: tokens, lens [n] = width written.
-// width a multiple of 4; idx, rows and meta 16-byte aligned.
+// no bits), meta [n] int4 (the M96 kernel 1's tiles) and, unless 0, vmeta [n] int4
+// (dkv_partial_v2's on the M96 items); umask 0: tokens, lens [n] = width written. width a multiple
+// of 4; idx, rows, meta and vmeta 16-byte aligned.
 int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int num_kv, int64_t rows,
-                            int64_t lens, int64_t meta, int64_t stream);
+                            int64_t lens, int64_t meta, int64_t vmeta, int64_t stream);
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS), with AITER_OPUS_V2=1: dkv_partial_v2 is the
 // dkv_partial of pairs of the asm kernel 1's lists over their unions in the group layout (meta
 // (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh; mode 1 / 2: the M96

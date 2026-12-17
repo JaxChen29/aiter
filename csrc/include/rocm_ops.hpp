@@ -1889,6 +1889,7 @@ namespace py = pybind11;
           py::arg("rows"),                          \
           py::arg("lens"),                          \
           py::arg("meta"),                          \
+          py::arg("vmeta"),                         \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_partial_v2",          \
           &sparse_mla_bwd_dkv_partial_v2,           \

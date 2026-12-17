@@ -311,6 +311,7 @@ def _make_ops(module):
         rows: int,
         lens: int,
         meta: int,
+        vmeta: int,
         stream: int,
     ) -> int: ...
 
@@ -873,13 +874,16 @@ def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1):
     return pairs and ((g, g * topk, pairs[0]), *pairs[1:])
 
 
-def _k1_inputs(ops, run, items, num_kv, timers, pair=None, token_rows=None):
+def _k1_inputs(
+    ops, run, items, num_kv, timers, pair=None, token_rows=None, vmeta=False
+):
     """The asm kernel 1's inputs: its lists in the pre-pass format (k1_lists: a used entry is row |
     token bits << 24, an unused one its list's first row with no bit), their lengths, delta =
     rowsum(o * do) (ODO-512) and the M96 kernel 1's tile meta (the item's two lists share every
     entry: 32-row tiles of list a, shared, list b's first, list b). Tokens keep their top-k order:
     every slot is walked, the unused ones masked (sorting cost more than it saved). Returns the
-    run's tensors (contiguous) and (rows, lens, delta, meta).
+    run's tensors (contiguous) and (rows, lens, delta, meta, vmeta); vmeta: dkv_partial_v2's meta
+    on the M96 kernel 1's items, (blocks, 0, 0, blocks) (k1_lists), else None.
     pair = (g, L, U): kernel 1's lists as pairs 2p, 2p + 1 in the group layout, of union items
     (union_pairs on their lists) or of g tokens (pair_prepass on the tokens' top-k; the run's
     tensors become the lists' [T / g, g H, ...]); the run's top-k becomes the pairs' unions [pairs,
@@ -912,16 +916,17 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None, token_rows=None):
             _check(ops.pair_prepass(*args), "pair_prepass")
             q, o, do = (t.view(2 * n, g * t.shape[1], t.shape[2]) for t in (q, o, do))
             lse = lse.view(2 * n, -1)
-        idx, lists = uni, 2 * n
+        idx, lists, vmeta = uni, 2 * n, None
     else:
         n = lists = idx.shape[0]
         umask, lens = items[:2] if items else (None, idx.new_empty(n))
         rows, meta = torch.empty_like(idx), idx.new_empty((n, 4))
+        vmeta = idx.new_empty((n, 4)) if vmeta else None
         mask = 0 if umask is None else umask.data_ptr()
         args = (idx.data_ptr(), mask, n, idx.shape[1], num_kv, rows.data_ptr())
-        _check(
-            ops.k1_lists(*args, lens.data_ptr(), meta.data_ptr(), stream), "k1_lists"
-        )
+        vptr = 0 if vmeta is None else vmeta.data_ptr()
+        args += (lens.data_ptr(), meta.data_ptr(), vptr, stream)
+        _check(ops.k1_lists(*args), "k1_lists")
     delta = torch.empty((lists, q.shape[1]), dtype=torch.float32, device=q.device)
     n = token_rows or delta.numel()
     args = (o.data_ptr(), do.data_ptr(), delta.data_ptr(), n)
@@ -930,7 +935,7 @@ def _k1_inputs(ops, run, items, num_kv, timers, pair=None, token_rows=None):
     if e:
         e[1].record()
         timers.setdefault("k1_lists", []).append(tuple(e))
-    return (q, o, do, lse, idx), (rows, lens, delta, meta)
+    return (q, o, do, lse, idx), (rows, lens, delta, meta, vmeta)
 
 
 def _run(
@@ -1241,7 +1246,7 @@ def _sparse_mla_bwd_impl(
     if pair:  # records [lists, L + 64, 64]; the CSR takes a pair's union as pseg tokens
         (_, L, U), pseg, bounds = pair
         run, k1_in = _k1_inputs(ops, run, items, num_kv, timers, pair[0], token_rows)
-        k1, items, topk = (k1[0], *k1_in), None, U // pseg
+        k1, items, topk = (k1[0], *k1_in[:4]), None, U // pseg
         Tr, Hr = bounds[-1], run[0].shape[1]
         tc = max(b - a for a, b in itertools.pairwise(bounds)) // 2 * pseg
         rec = (tc // pseg * 2, L + 64, 64)
@@ -1258,17 +1263,16 @@ def _sparse_mla_bwd_impl(
             bounds = _aligned(bounds, grid, min(most, CSR_TOKENS_MAX // seg))
         tc = max(b - a for a, b in itertools.pairwise(bounds))
         if k1 and tc <= most:
-            run, k1_in = _k1_inputs(ops, run, items, num_kv, timers)
-            k1 = (k1[0], *k1_in)
+            vm = bool(hr and v2_on)
+            run, k1_in = _k1_inputs(ops, run, items, num_kv, timers, vmeta=vm)
+            k1 = (k1[0], *k1_in[:4])
         else:
             k1 = None
         rec = (tc, hr, topk) if k1 and hr else None
         v2 = None
         if k1 and hr and v2_on:  # grp96 (MIX on union items)
-            blk = k1[4][:, :1] // 2  # an item's blocks: both lists over all of them
             mix = items is not None
-            vmeta = torch.cat([blk, 0 * blk, 0 * blk, blk], 1)
-            v2 = (vmeta, items[3] if mix else 1, 1, 96, 48 if mix else 64, 1 + mix)
+            v2 = (k1_in[4], items[3] if mix else 1, 1, 96, 48 if mix else 64, 1 + mix)
     buf = _alloc(
         ops,
         Tr,

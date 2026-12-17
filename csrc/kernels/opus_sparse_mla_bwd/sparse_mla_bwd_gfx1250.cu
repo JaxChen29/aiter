@@ -192,13 +192,15 @@ hipFunction_t asm_kernel(const char* co, const char* symbol) {
 // The asm kernel 1's lists in the pre-pass format from the run's lists idx [n, len] (top-k, or
 // union lists with umask): an entry is row | bits << 24 for a row in [0, num_kv) (bits: umask's,
 // 1 for a token), else the list's first row (0 if that one is unused); meta = 2 ceil(lens / 64) in
-// all four fields (the M96 kernel 1's tile meta); tokens (no umask) get lens = len. One workgroup
-// a list, 4 entries a thread at a time.
+// all four fields (the M96 kernel 1's tile meta) and, with vmeta, vmeta = (ceil(lens / 64), 0, 0,
+// ceil(lens / 64)) (dkv_partial_v2's on the M96 items: both lists over all blocks); tokens (no
+// umask) get lens = len. One workgroup a list, 4 entries a thread at a time.
 __global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ idx,
                                                        const uint8_t* __restrict__ umask, int n,
                                                        int len, int num_kv, int* __restrict__ rows,
                                                        int* __restrict__ lens,
-                                                       int4* __restrict__ meta) {
+                                                       int4* __restrict__ meta,
+                                                       int4* __restrict__ vmeta) {
     const int i = blockIdx.x;
     if (i >= n) return;
     const long base = (long)i * len;
@@ -217,6 +219,7 @@ __global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ i
     const int l = umask ? lens[i] : len, t = (l + 63) / 64 * 2;
     if (!umask) lens[i] = len;
     meta[i] = make_int4(t, t, t, t);
+    if (vmeta) vmeta[i] = make_int4(t / 2, 0, 0, t / 2);
 }
 }   // namespace
 
@@ -454,12 +457,14 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
 }
 
 int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int num_kv, int64_t rows,
-                            int64_t lens, int64_t meta, int64_t stream) {
-    if (n < 1 || width < 4 || width % 4 || num_kv < 1 || (idx | rows | meta) % 16 || umask % 4)
+                            int64_t lens, int64_t meta, int64_t vmeta, int64_t stream) {
+    if (n < 1 || width < 4 || width % 4 || num_kv < 1 || (idx | rows | meta | vmeta) % 16 ||
+        umask % 4)
         return SPARSE_MLA_BWD_ERR_ARGS;
     hipLaunchKernelGGL(k1_lists_kernel, dim3(n), dim3(256), 0, ptr_of<ihipStream_t>(stream),
                        ptr_of<const int>(idx), ptr_of<const uint8_t>(umask), n, width, num_kv,
-                       ptr_of<int>(rows), ptr_of<int>(lens), ptr_of<int4>(meta));
+                       ptr_of<int>(rows), ptr_of<int>(lens), ptr_of<int4>(meta),
+                       ptr_of<int4>(vmeta));
     return (int)hipGetLastError();
 }
 
