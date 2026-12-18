@@ -33,14 +33,16 @@ it; a second call must give bitwise the same results.
   accumulate  ``dkv_out`` gets dKV added, and it is the returned dKV; also with
               ``dkv_full_fp32``
   chunks      the default chunk count bounds tokens x top-k (4352 x 2048 entries) and the
-              tokens (65280), on the pair path (AITER_OPUS_V2) the CSR tokens and 4 GiB of
-              kernel 1's records and q rows; explicit counts give near-equal chunks
+              tokens (65280), on the pair path (AITER_OPUS_V2) the CSR tokens, 4 GiB of
+              kernel 1's q rows and 52 GiB of workspace; explicit counts give near-equal
+              chunks
   indices     slots outside [0, num_kv) give bitwise the results of -1, on both CSR paths
 
 Each table is also printed as one JSON line, which benchmark drivers collect. gfx950 and gfx1250.
 """
 
 import argparse
+import functools
 import itertools
 import re
 from dataclasses import dataclass
@@ -55,8 +57,10 @@ from aiter.ops.opus.sparse_mla_bwd import (
     TOPK_ALIGN,
     _aligned,
     _chunk_bounds,
+    _ops,
     _pairs,
     _sparse_mla_bwd_impl,
+    _ws_bytes,
     sparse_mla_bwd,
 )
 from aiter.test_common import benchmark, run_perftest
@@ -541,18 +545,18 @@ def check_chunks():
         got = len(_chunk_bounds(T, topk, None)) - 1
         if got != n:
             failures.append(f"T={T} topk={topk}: {got} default chunks, want {n}")
-    # (lists, list entries): GLM-5 CP8 / CP4 / CP1, Kimi-M CP1, a chunk's q rows within 4 GiB,
-    # one pair
+    # (lists, list entries, num_kv): GLM-5 CP8 / CP4 / CP1 and Kimi-M CP1 within 52 GiB of
+    # workspace, a chunk's q rows within 4 GiB, one pair
     pairs = {
-        (8704, 2048): 1,
-        (8704, 4096): 2,
-        (8704, 6144): 2,
-        (6554, 4096): 1,
-        (400000, 64): 7,
-        (2, 64): 1,
+        (8704, 2048, 69632): 1,
+        (8704, 4096, 69632): 1,
+        (8704, 6144, 69632): 2,
+        (6554, 4096, 32768): 1,
+        (400000, 64, 69632): 7,
+        (2, 64, 69632): 1,
     }
-    for (lists, L), n in pairs.items():
-        plan = _pairs(lists, L, None)
+    for (lists, L, num_kv), n in pairs.items():
+        plan = _pairs(lists, L, None, ws=functools.partial(_ws_bytes, _ops(), num_kv))
         got = plan and len(plan[2]) - 1
         if got != n:
             failures.append(f"{lists} lists of {L}: {got} pair chunks, want {n}")

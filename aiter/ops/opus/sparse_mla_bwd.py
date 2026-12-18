@@ -75,10 +75,13 @@ UNION_KV_MAX = 81600  # the union pre-pass keeps a byte per KV row in LDS
 UNION_SAMPLE = 512
 # ... and counts rows in parts of <= 255 tokens (8-bit counts): at most 255 * 256 tokens per chunk
 CSR_TOKENS_MAX = 255 * 256
-# num_chunks=None: the fewest chunks of at most this many (token, slot) entries (tokens x top-k padded to
-# TOPK_ALIGN), so that the workspace bound does not depend on the top-k: 4352 tokens at top-k 2048, 17408 at 512;
-# at most CSR_TOKENS_MAX tokens (the transposition CSR)
+# num_chunks=None with the compiled dq: the fewest chunks of at most this many (token, slot) entries (tokens x
+# top-k padded to TOPK_ALIGN), so that the workspace bound does not depend on the top-k: 4352 tokens at top-k
+# 2048, 17408 at 512; at most CSR_TOKENS_MAX tokens (the transposition CSR)
 CHUNK_ENTRIES_DEFAULT = 4352 * 2048
+# ... with the asm kernel 1: the fewest chunks whose workspace (_ws_bytes) stays within this, the bound that 4 GiB
+# of P / dS records a chunk set on the pair path before (kernel 1 addresses an item's records from a 64-bit base)
+WORKSPACE_MAX = 52 * 2**30
 STRIDE_MAX = 2**31 - 1  # the kernels take strides as int32
 KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
@@ -695,6 +698,31 @@ def _aligned(bounds, grid, cap):
     return a if max(y - x for x, y in itertools.pairwise(a)) <= cap else bounds
 
 
+def _fewest(k, last, bounds, fits):
+    """bounds(k) of the fewest chunks, k at least (last at most), whose largest fits(size, k)."""
+    while True:
+        b = bounds(k)
+        if k >= last or fits(max(y - x for x, y in itertools.pairwise(b)), k):
+            return b
+        k += 1
+
+
+def _ws_bytes(ops, num_kv, tc, topk, rec, chunks):
+    """The bytes of _alloc's buffers that grow with the chunks on the asm kernel 1's paths (Q/K
+    576, bf16 partial rows): the P / dS records ``rec`` (two chunks' with more than one), the
+    partial rows, CSR and reduce buffers of chunks of at most tc CSR tokens of topk entries, and
+    the fp32 dKV sum of more than one chunk."""
+    n, d = tc * topk, 576
+    if num_kv <= CSR_KV_MAX and tc <= CSR_TOKENS_MAX:
+        csr = ops.csr_ws_bytes(num_kv)
+    else:
+        csr = 8 * n + ops.csr_temp_bytes(n, num_kv)
+    records = 4 * min(chunks, 2) * rec[0] * rec[1] * rec[2]
+    acc = 4 * d * num_kv if chunks > 1 else 0
+    reduce = 4 * d * ops.dkv_reduce_ws_rows(n, num_kv, d)
+    return records + (2 * d + 4) * n + reduce + csr + acc
+
+
 def _alloc(
     ops,
     T,
@@ -838,39 +866,46 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
     return *(_items(t, g, f, not force) for t, f in fills), uidx, (umask, ulen, H, seg)
 
 
-def _pairs(n, L, num_chunks, grid=1):
+def _pairs(n, L, num_chunks, grid=1, ws=None):
     """The asm kernel 1's n lists of at most L entries as pairs 2p, 2p + 1, whose unions in the
     group layout (U entries a pair, seg CSR segments of at most TOPK_MAX) the CSR and
     dkv_partial_v2 take; num_chunks None: the fewest chunks within CSR_TOKENS_MAX CSR tokens and
-    4 GiB of records and of q rows (not CHUNK_ENTRIES_DEFAULT entries: fewer, larger chunks ran
-    faster, one where it fits, at up to four times the workspace), their bounds _aligned to grid
-    lists. Returns (U, seg, bounds), the bounds in lists of chunks of whole pairs, or None: an odd
-    n, or a chunk's records or q rows of 4 GiB or more (kernel 1's 32-bit offsets)."""
+    4 GiB of q rows (kernel 1's 32-bit offsets) whose workspace ws(CSR tokens, their entries,
+    records, chunks) stays within WORKSPACE_MAX (no bound without ws), their bounds _aligned to
+    grid lists. Returns (U, seg, bounds), the bounds in lists of chunks of whole pairs, or None:
+    an odd n, or a chunk's q rows of 4 GiB or more."""
     if n % 2:
         return None
     seg = -(-2 * L // TOPK_MAX)
     U = -(-2 * L // (64 * seg)) * 64 * seg
-    list_bytes = max((L + 64) * 128, 64 * 1152)  # a list's records or q rows
-    if num_chunks is None:  # the most pairs a chunk
-        most = min(CSR_TOKENS_MAX // seg, (2**32 - 1) // list_bytes // 2)
-        num_chunks = -(-(n // 2) // most)
-    bounds = [2 * b for b in _chunk_bounds(n // 2, U, num_chunks, seg)]
-    cap = min(2 * (CSR_TOKENS_MAX // seg), (2**32 - 1) // list_bytes)
-    bounds = _aligned(bounds, grid, cap)
-    tc = max(b - a for a, b in itertools.pairwise(bounds))
-    if tc * list_bytes >= 2**32:
+    most = (2**32 - 1) // (64 * 1152)  # lists of 64 q rows
+    cap = min(2 * (CSR_TOKENS_MAX // seg), most)
+
+    def bounds(k):
+        return _aligned([2 * b for b in _chunk_bounds(n // 2, U, k, seg)], grid, cap)
+
+    def fits(t, k):  # t lists: their records and the U entries of t / 2 pairs
+        w = ws(t // 2 * seg, U // seg, (t, L + 64, 64), k) if ws else 0
+        return t <= cap and w <= WORKSPACE_MAX
+
+    if num_chunks:
+        b = bounds(num_chunks)
+    else:
+        b = _fewest(-(-n // cap), n // 2, bounds, fits)
+    if max(y - x for x, y in itertools.pairwise(b)) > most:
         return None
-    return U, seg, bounds
+    return U, seg, b
 
 
-def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1):
+def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1, ws=None):
     """H 64 / 32: kernel 1's lists of g = 64 / H tokens as pairs (_pairs) from the tokens' top-k
     (pair_prepass, L = g topk). Returns ((g, L, U), seg, bounds), or None: other H, tokens that
     don't make whole pairs, or num_kv past the pre-pass's 2^24 rows."""
     g = {64: 1, 32: 2}.get(H)
     if not g or T % (2 * g) or num_kv > 1 << 24:
         return None
-    pairs = _pairs(T // g, g * topk, num_chunks, grid)  # topk: a multiple of TOPK_ALIGN
+    # topk: a multiple of TOPK_ALIGN
+    pairs = _pairs(T // g, g * topk, num_chunks, grid, ws)
     return pairs and ((g, g * topk, pairs[0]), *pairs[1:])
 
 
@@ -1219,7 +1254,8 @@ def _sparse_mla_bwd_impl(
     # (H 96 / 48 / 24)
     v2_on = os.environ.get("AITER_OPUS_V2") != "0"
     grid = _n_wg(q.device) if k1 else 1  # the asm kernel 1's persistent workgroups
-    pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks, grid)
+    ws = functools.partial(_ws_bytes, ops, num_kv)  # its workspace for a chunking
+    pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks, grid, ws)
     if not pair:
         plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
         if k1 and k1[1] != (plan[0] if plan else 1):  # its code object's items
@@ -1233,7 +1269,7 @@ def _sparse_mla_bwd_impl(
     Tr, Hr = run[4].shape[0], run[0].shape[1]  # tokens or union items, their q rows
     topk = run[4].shape[1]
     if k1 and v2_on and items and H in (16, 8, 12):  # lists of Hr // H tokens
-        pair = _pairs(Tr, topk, num_chunks, grid)
+        pair = _pairs(Tr, topk, num_chunks, grid, ws)
         pair = pair and ((Hr // H, topk, pair[0]), *pair[1:])
     # a short last union item: read up to its tokens' rows on the pair path at H 12, whose kernels
     # all bound their rows (opus_k1_h12 by q_rows, ODO, dkv_partial_v2), else padded
@@ -1257,11 +1293,24 @@ def _sparse_mla_bwd_impl(
         seg = items[3] if items else 1
         # the M96 kernel 1's records: two lists of 64 heads
         hr = 128 if k1 and Hr == 96 else None
-        # the asm kernel 1 addresses a chunk's records and q / dq rows with 32-bit offsets
-        most = (2**32 - 1) // max(topk * 2 * (hr or 64), Hr * 1152)
-        bounds = _chunk_bounds(Tr, topk, num_chunks, seg)
-        if k1:
-            bounds = _aligned(bounds, grid, min(most, CSR_TOKENS_MAX // seg))
+        # the asm kernel 1 addresses a chunk's q / dq rows with 32-bit offsets (an item's records
+        # from a 64-bit base); by default the fewest chunks within them, the CSR tokens and
+        # WORKSPACE_MAX
+        most = (2**32 - 1) // (Hr * 1152)
+        cap = min(most, CSR_TOKENS_MAX // seg)
+
+        def chunks(k):
+            b = _chunk_bounds(Tr, topk, k, seg)
+            return _aligned(b, grid, cap) if k1 else b
+
+        def fits(t, k):  # t items: their records and entries
+            rec = (t, hr or ops.record_heads(Hr), topk)
+            return t <= cap and ws(t, topk, rec, k) <= WORKSPACE_MAX
+
+        if k1 and num_chunks is None:
+            bounds = _fewest(-(-Tr // cap), Tr, chunks, fits)
+        else:
+            bounds = chunks(num_chunks)
         tc = max(b - a for a, b in itertools.pairwise(bounds))
         if k1 and tc <= most:
             vm = bool(hr and v2_on)
@@ -1390,20 +1439,22 @@ def sparse_mla_bwd(
             its memory traffic: the backward takes about 1.6x the time.
         num_chunks: Passes over the tokens. The op splits the T tokens into ``num_chunks``
             chunks of near-equal size (at most T chunks) and runs its kernels one chunk at a
-            time. None (the default) takes the fewest chunks of at most 4352 * 2048 (token,
-            slot) entries: 4352 tokens at TOPK 2048, 17408 at TOPK 512 (TOPK rounded up to a
-            multiple of 64, at most 65280 tokens). The workspace is about
+            time. None (the default) takes, with the compiled dq, the fewest chunks of at most
+            4352 * 2048 (token, slot) entries: 4352 tokens at TOPK 2048, 17408 at TOPK 512 (TOPK
+            rounded up to a multiple of 64, at most 65280 tokens). The workspace is about
             ``ceil(T / num_chunks) * TOPK * (2 * D_qk + 4 * Hp)`` bytes, Hp = H rounded up to 16
             (96 for 65..96 heads, 128 above), with ``4 * D_qk`` instead of ``2 * D_qk`` for
             ``dkv_full_fp32``: at the default bound 10.6 GiB for D_qk 576 at H 32, 13.8 GiB at
-            H 128. Unless AITER_OPUS_V2=0, pairs of the asm kernel 1's lists (H 64, 32, 16,
-            12 and 8) take the fewest chunks whose P / dS records and q rows stay within 4 GiB each
-            (kernel 1's 32-bit offsets): their workspace can reach about 52 GiB, 41.5 GiB at H 8
-            with 69632 tokens. On the asm kernel 1's path the bounds move to multiples of its
-            persistent grid (a workgroup a CU) where every chunk keeps one and the limits
-            allow, so a chunk can hold up to one grid more. More chunks save memory; fewer are
-            faster. The chunking changes the order of the dKV sums across chunks, so other
-            counts give results that differ in the last bits.
+            H 128. With the asm kernel 1 (on its tokens, union items or, unless
+            AITER_OPUS_V2=0, pairs of its lists) it takes the fewest chunks whose workspace (P /
+            dS records, partial rows, CSR and reduce buffers, the float32 dKV sum) stays within
+            52 GiB, of at most 65280 CSR tokens and 4 GiB of q rows (kernel 1's 32-bit offsets):
+            one chunk at 17408 tokens of H 32 (47.4 GiB), two at 69632 of H 8 (42.1 GiB with
+            unions of up to 6144 entries). On the asm kernel 1's path the bounds move to
+            multiples of its persistent grid (a workgroup a CU) where every chunk keeps one and
+            the limits allow, so a chunk can hold up to one grid more. More chunks save memory;
+            fewer are faster. The chunking changes the order of the dKV sums across chunks, so
+            other counts give results that differ in the last bits.
 
     Returns:
         ``(dq, dkv, d_sink)``. ``dq`` is [T, H, D_qk] bf16. ``dkv`` has the shape and dtype
