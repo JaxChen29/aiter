@@ -300,7 +300,11 @@ int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int nu
         return SPARSE_MLA_BWD_ERR_SHAPE;
     if (num_items < 1 || num_tokens <= (num_items - 1) * g || num_tokens > num_items * g)
         return SPARSE_MLA_BWD_ERR_ARGS;
-    hipLaunchKernelGGL(g1250::union_kernel, dim3(num_items), dim3(g1250::UNION_THREADS), 0,
+    // the map's fields: 2 / 4 / 8 bits a row
+    const auto k = g <= 2   ? g1250::union_kernel<2>
+                   : g <= 4 ? g1250::union_kernel<4>
+                            : g1250::union_kernel<8>;
+    hipLaunchKernelGGL(k, dim3(num_items), dim3(g1250::UNION_THREADS), 0,
                        ptr_of<ihipStream_t>(stream), ptr_of<const int>(indices), g, topk,
                        num_tokens, num_kv, lp, ptr_of<int>(uidx), ptr_of<unsigned char>(umask),
                        ptr_of<int>(ulen));
