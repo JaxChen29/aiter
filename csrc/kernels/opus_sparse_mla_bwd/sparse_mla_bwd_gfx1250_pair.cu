@@ -72,6 +72,8 @@ __device__ __forceinline__ void exchange(unsigned int (&k)[KPT], int q)
 
 // Sorts the workgroup's 2^M keys ascending, KPT per thread. Thread tid holds indices KPT tid ..
 // KPT tid + KPT - 1 on entry and exit; returns the LDS buffer that is free afterwards.
+// A relayout keeps its barrier only when keys change waves (r0 or the target layout above 5):
+// the delivered pre-pass's sort (FEWBAR, R157), 24 barriers to 9 at M 13.
 template <int M, int KPT>
 __device__ __forceinline__ int
 bitonic_sort(unsigned int (&k)[KPT], unsigned int (*lds)[(1 << M) + (1 << M) / 16], int tid)
@@ -84,7 +86,16 @@ bitonic_sort(unsigned int (&k)[KPT], unsigned int (*lds)[(1 << M) + (1 << M) / 1
 #pragma unroll
         for(int s = 0; s < KPT; ++s)
             from_base[lds_off(s, r0)] = k[s];
-        __syncthreads();
+        // keys change waves only when a layout puts a wave-id bit (tid bit >= 5, wave32) below
+        // index bit r0 + R; otherwise each wave reads back only its own stores, which its
+        // in-order LDS ops order
+        if(r0 > 5 || to > 5)
+            __syncthreads();
+        else
+        {
+            __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+            __builtin_amdgcn_wave_barrier();
+        }
 #pragma unroll
         for(int s = 0; s < KPT; ++s)
             k[s] = to_base[lds_off(s, to)];
@@ -125,6 +136,7 @@ bitonic_sort(unsigned int (&k)[KPT], unsigned int (*lds)[(1 << M) + (1 << M) / 1
             if(b < p)
                 exchange(k, b);
     }
+    __syncthreads(); // the caller reuses both buffers; the last relayouts kept no barrier
     return buf;
 }
 
@@ -231,9 +243,11 @@ __global__ __launch_bounds__((1 << M) / KPT) void pair_prepass_kernel(const int*
     {
         const bool start = starts_entry(key[s], s ? key[s - 1] : prev);
         c |= token_bit(key[s]);
-        n1 += start && cls(c) == 1;
-        n3 += start && cls(c) == 3;
-        n2 += start && cls(c) == 2;
+        // & evaluates both sides: with && the compiler branched on each class test at IT 2,
+        // which took 116 VGPRs (8 waves a SIMD) where IT 1 takes 64
+        n1 += start & (cls(c) == 1);
+        n3 += start & (cls(c) == 3);
+        n2 += start & (cls(c) == 2);
         c = start ? 0 : c;
     }
     constexpr uint64_t kField = (1 << 21) - 1; // the counts at bits 0, 21 and 42
