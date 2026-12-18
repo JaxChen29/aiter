@@ -794,7 +794,7 @@ def _union_plan(H, topk, num_kv, g=None):
     their top-k lists, so that an entry shared by neighbouring tokens gets one partial row: g =
     64 // H up to 32 heads (one dq CTA), 96 // H up to 48 (two; at 128 rows dkv_partial costs
     more than the dropped rows save), none above. The CSR and dkv_partial take an item's list as
-    seg tokens of seg_len <= TOPK_MAX entries. Returns (g, seg, seg_len), or None to run
+    seg tokens of at most seg_len <= TOPK_MAX entries. Returns (g, seg, seg_len), or None to run
     tokens. ``g``: that many tokens an item instead."""
     g = g or (64 // H if H <= 32 else 96 // H)
     if base_gfx_arch(get_gfx()) != "gfx1250" or g < 2 or num_kv > UNION_KV_MAX:
@@ -817,8 +817,9 @@ def _items(t, g, fill=0, pad=True):
 
 def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force=False):
     """q / o / do / lse as items [n, g H, ...] (_items: the tokens past T zero, lse +inf so that
-    their P is 0) and the items' union lists [n, seg * seg_len] (sparse_mla_bwd_union), seg cut
-    down to the fewest that hold the longest list (a second host sync).
+    their P is 0) and the items' union lists (sparse_mla_bwd_union) cut to the longest one (a
+    second host sync): the fewest seg segments of at most seg_len entries that hold it, each of
+    whole TOPK_ALIGN blocks.
     Returns them and (umask, ulen, H, seg) for _run, or None when the lists of UNION_SAMPLE evenly
     spaced items (one host sync; all items' lists follow it) are less than a third shorter than
     their tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial
@@ -854,9 +855,11 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
     if use:
         if force or m < n:
             union(idx, n, T)
-        seg = max(1, -(-int(ulen.max()) // seg_len))
-        uidx = uidx[:, : seg * seg_len].contiguous()
-        umask = umask[:, : seg * seg_len].contiguous()
+        longest = int(ulen.max())
+        seg = max(1, -(-longest // seg_len))
+        w = seg * max(TOPK_ALIGN, -(-longest // (TOPK_ALIGN * seg)) * TOPK_ALIGN)
+        uidx = uidx[:, :w].contiguous()
+        umask = umask[:, :w].contiguous()
     if e:
         e[1].record()
         timers.setdefault("union", []).append(tuple(e))
