@@ -6,9 +6,13 @@
 //   - csr_count loads U indices a thread before their LDS atomics (one load per atomic before);
 //   - csr_offsets splits a word's parts over CSR_OFF_GROUPS threads (one thread walked all P
 //     parts, in 68 CTAs) and does each CTA's row prefix in one wave: CTAs of CSR_OFF_WORDS words;
+//     a thread's CSR_OFF_PARTS loads all go out before the first is used (the compiler had waited
+//     for each: one memory round trip a part);
 //   - csr_scatter orders its tokens' LDS cursors by a barrier without a memory fence (a
 //     __syncthreads also waited for the dest stores of every token) and addresses its loads and
-//     stores from wave-uniform bases (64-bit VGPR addresses waited for each other).
+//     stores from wave-uniform bases (64-bit VGPR addresses waited for each other); its part's
+//     cursors come in by 8-byte loads all in flight before the LDS stores (a loop had waited for
+//     every two words: 8-17 round trips).
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 #include "sparse_mla_bwd_gfx950_csr.cuh"
@@ -52,8 +56,10 @@ __global__ __launch_bounds__(CSR_OFFSETS_BLOCK_SIZE) void csr_offsets_kernel(
     const int pp = (P + CSR_OFF_GROUPS - 1) / CSR_OFF_GROUPS, p0 = g * pp;
     unsigned h[CSR_OFF_PARTS], c[4] = {};
 #pragma unroll
+    for (int i = 0; i < CSR_OFF_PARTS; ++i) h[i] = hist[(long)min(p0 + i, P - 1) * nw + wc];
+    __builtin_amdgcn_sched_barrier(0);   // every load in flight before the first is used
+#pragma unroll
     for (int i = 0; i < CSR_OFF_PARTS; ++i) {
-        h[i] = hist[(long)min(p0 + i, P - 1) * nw + wc];
         if (i >= pp || p0 + i >= P) h[i] = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) c[k] += (h[i] >> (8 * k)) & 255u;
@@ -108,7 +114,18 @@ __global__ __launch_bounds__(CSR_BLOCK_SIZE) void csr_scatter_kernel(
     const int nw = (num_kv + 3) / 4, p = opus::block_id_x(), tid = opus::thread_id_x();
     const int nblk = (nw + CSR_OFF_WORDS - 1) / CSR_OFF_WORDS;   // <= CSR_BLOCK_SIZE
     int* blk = reinterpret_cast<int*>(cur + 2 * nw);
-    for (int i = tid; i < 2 * nw; i += CSR_BLOCK_SIZE) cur[i] = off[(long)p * 2 * nw + i];
+    {   // the part's cursors (2 nw words, as nw 8-byte pairs), every load in flight first
+        constexpr int CW = ((gfx950::CSR_KV_MAX + 3) / 4 + CSR_BLOCK_SIZE - 1) / CSR_BLOCK_SIZE;
+        const auto* src = reinterpret_cast<const opus::u32x2_t*>(off + (long)p * 2 * nw);
+        opus::u32x2_t v[CW];
+#pragma unroll
+        for (int k = 0; k < CW; ++k) v[k] = src[min(tid + k * CSR_BLOCK_SIZE, nw - 1)];
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int k = 0; k < CW; ++k)
+            if (tid + k * CSR_BLOCK_SIZE < nw)
+                reinterpret_cast<opus::u32x2_t*>(cur)[tid + k * CSR_BLOCK_SIZE] = v[k];
+    }
     // inclusive scan of the csr_offsets CTA totals -> blk[i + 1]; blk[0] = 0
     const int bs = tid < nblk ? blocksum[tid] : 0;
     if (tid <= nblk) blk[tid] = 0;

@@ -155,21 +155,27 @@ __global__ __launch_bounds__((1 << M) / KPT) void pair_prepass_kernel(const int*
     // keys 4 i .. 4 i + 3 of a thread are slots p .. p + 3 of the pair, p = 4 (i * BlockSize +
     // tid), so a wave reads 128 adjacent slots; any order works, the sort needs each key once.
     // Slots past the pair's tokens read its last token's row, so every load is in bounds.
+    // Fast: all of a thread's loads go out before any key is formed (the delivered pre-pass's
+    // fix: a short-circuit && in the key test had made each load wait for the one before).
     unsigned int key[KPT];
+    int in_row[Fast ? KPT : 1], in_tok[Fast ? KPT / 4 : 1];
 #pragma unroll
     for(int i = 0; i < KPT / 4; ++i)
     {
         const int p = 4 * (i * BlockSize + tid);
         int r[4], t[4];
-        if constexpr(Fast) // the 4 slots share a token, as do a wave's 128
+        if constexpr(Fast) // a wave's 128 slots share a token: their rows at a scalar offset
         {
-            t[0] = t[1] = t[2] = t[3] = static_cast<int>(p * div_k >> 32);
-            const int4 v              = *reinterpret_cast<const int4*>(
-                item_row + min(t[0], G - 1) * topk_stride + p - t[0] * topk_k);
-            r[0] = v.x;
-            r[1] = v.y;
-            r[2] = v.z;
-            r[3] = v.w;
+            const int pw = __builtin_amdgcn_readfirstlane(p - 4 * (tid % warpSize));
+            in_tok[i]    = static_cast<int>(pw * div_k >> 32);
+            const int4 v = *reinterpret_cast<const int4*>(
+                item_row + (min(in_tok[i], G - 1) * topk_stride + pw - in_tok[i] * topk_k) +
+                4 * (tid % warpSize));
+            in_row[4 * i]     = v.x;
+            in_row[4 * i + 1] = v.y;
+            in_row[4 * i + 2] = v.z;
+            in_row[4 * i + 3] = v.w;
+            continue;
         }
         else
         {
@@ -187,6 +193,13 @@ __global__ __launch_bounds__((1 << M) / KPT) void pair_prepass_kernel(const int*
                     ? static_cast<unsigned int>(r[j]) << kTokBits | t[j]
                     : kNone;
     }
+    if constexpr(Fast) // & evaluates both sides: no branch waits on one row's load
+#pragma unroll
+        for(int s = 0; s < KPT; ++s)
+            key[s] = ((in_tok[s / 4] < G) &
+                      (static_cast<unsigned int>(in_row[s]) < static_cast<unsigned int>(num_kv)))
+                         ? static_cast<unsigned int>(in_row[s]) << kTokBits | in_tok[s / 4]
+                         : kNone;
 
     unsigned int* const scratch = lds[bitonic_sort<M, KPT>(key, lds, tid)];
     // A run of joining keys holds at most G <= 8 keys, so it crosses at most one thread boundary:
