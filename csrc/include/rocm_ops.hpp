@@ -1885,8 +1885,10 @@ namespace py = pybind11;
           py::arg("umask"),                         \
           py::arg("n"),                             \
           py::arg("width"),                         \
+          py::arg("ld"),                            \
           py::arg("num_kv"),                        \
           py::arg("rows"),                          \
+          py::arg("out"),                           \
           py::arg("lens"),                          \
           py::arg("meta"),                          \
           py::arg("vmeta"),                         \
@@ -1932,6 +1934,7 @@ namespace py = pybind11;
           py::arg("ulen"),                          \
           py::arg("n_items"),                       \
           py::arg("lp"),                            \
+          py::arg("ld"),                            \
           py::arg("num_kv"),                        \
           py::arg("rows1"),                         \
           py::arg("lens1"),                         \

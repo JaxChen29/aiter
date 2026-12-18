@@ -300,7 +300,7 @@ __device__ __forceinline__ int wave_sum_incl(int x, int lane)
 // counts places the entries in LDS and 16-byte stores write the outputs from there. A shared row's
 // b bits come from b's own entry of it: the shared rows are in row order in both lists, so b's k-th
 // is the union's entry A + k. Waves a SIMD: 2 workgroups of 1024 or 768 threads, 4 of 512 (1 at
-// E 16: its LDS).
+// E 16: its LDS). The lists' rows are ld >= lp slots apart.
 template <int BlockSize, int E>
 __global__ __launch_bounds__(BlockSize)
     __attribute__((amdgpu_waves_per_eu(E == 16 ? 8 : BlockSize == 768 ? 12 : 16))) void
@@ -309,6 +309,7 @@ __global__ __launch_bounds__(BlockSize)
                        const int* __restrict__ ulen,
                        int n_items,
                        int lp,
+                       int ld,
                        int num_kv,
                        int union_stride,
                        int* __restrict__ rows1,
@@ -327,12 +328,14 @@ __global__ __launch_bounds__(BlockSize)
     __shared__ int brk[2][NW];  // each wave's first slot whose row is not above the previous one
     __shared__ int wsum[2][NW]; // each wave's counts of a's and b's slots: own | shared << 16
     const int p = blockIdx.x, tid = threadIdx.x, lane = tid % 32, w = tid / 32, i0 = E * tid;
-    if(2 * p + 1 >= n_items || num_kv < 1 || num_kv > kUnionKvMax || lp > N || lp % 64)
+    if(2 * p + 1 >= n_items || num_kv < 1 || num_kv > kUnionKvMax || lp > N || lp % 64 || ld < lp)
         return; // launch guards: a bad launch exits
-    const int* const ua     = uidx + static_cast<int64_t>(2 * p) * lp; // b's list follows a's
-    const uint8_t* const ma = umask + static_cast<int64_t>(2 * p) * lp;
+    const int* const ul[2]     = {uidx + static_cast<int64_t>(2 * p) * ld,
+                                  uidx + static_cast<int64_t>(2 * p + 1) * ld};
+    const uint8_t* const ml[2] = {umask + static_cast<int64_t>(2 * p) * ld,
+                                  umask + static_cast<int64_t>(2 * p + 1) * ld};
     const int len[2] = {min(max(ulen[2 * p], 0), lp), min(max(ulen[2 * p + 1], 0), lp)};
-    const int f0 = ua[0], f1 = ua[lp]; // the lists' first rows: the pads
+    const int f0 = ul[0][0], f1 = ul[1][0]; // the lists' first rows: the pads
     // slots i0 .. i0 + E - 1 of list l (1: b), both lists' loads in flight at once; a thread past a
     // list reads its first slots (one cached line a wave), so that no load waits behind a branch
     int r[2][E], prev[2];
@@ -344,14 +347,14 @@ __global__ __launch_bounds__(BlockSize)
 #pragma unroll
         for(int q = 0; q < E / 4; ++q)
         {
-            const int4 v    = *reinterpret_cast<const int4*>(ua + l * lp + s + 4 * q);
+            const int4 v    = *reinterpret_cast<const int4*>(ul[l] + s + 4 * q);
             r[l][4 * q]     = v.x;
             r[l][4 * q + 1] = v.y;
             r[l][4 * q + 2] = v.z;
             r[l][4 * q + 3] = v.w;
         }
-        m[l]    = *reinterpret_cast<const mask_t*>(ma + l * lp + s);
-        prev[l] = ua[l * lp + max(s - 1, 0)];
+        m[l]    = *reinterpret_cast<const mask_t*>(ml[l] + s);
+        prev[l] = ul[l][max(s - 1, 0)];
     }
     // the maps cleared while the loads fly
     const int words = ((num_kv + 31) / 32 + 3) & ~3; // the maps' words, whole quads
@@ -576,6 +579,7 @@ int sparse_mla_bwd_union_pairs(int64_t uidx,
                                int64_t ulen,
                                int n_items,
                                int lp,
+                               int ld,
                                int num_kv,
                                int64_t rows1,
                                int64_t lens1,
@@ -584,8 +588,8 @@ int sparse_mla_bwd_union_pairs(int64_t uidx,
                                int union_stride,
                                int64_t stream)
 {
-    if(n_items < 2 || n_items % 2 || lp < 64 || lp % 64 || lp > 16384 || num_kv < 1 ||
-       num_kv > kUnionKvMax || union_stride < 2 * lp || union_stride % 4 ||
+    if(n_items < 2 || n_items % 2 || lp < 64 || lp % 64 || lp > 16384 || ld < lp || ld % 64 ||
+       num_kv < 1 || num_kv > kUnionKvMax || union_stride < 2 * lp || union_stride % 4 ||
        (uidx | umask | rows1 | uni) % 16)
         return SPARSE_MLA_BWD_ERR_ARGS;
     auto run = [&](auto kernel, int block_size) {
@@ -599,6 +603,7 @@ int sparse_mla_bwd_union_pairs(int64_t uidx,
                            reinterpret_cast<const int*>(ulen),
                            n_items,
                            lp,
+                           ld,
                            num_kv,
                            union_stride,
                            reinterpret_cast<int*>(rows1),

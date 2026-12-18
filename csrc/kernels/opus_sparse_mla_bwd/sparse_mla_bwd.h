@@ -81,13 +81,15 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
 int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernarg,
                               int kernarg_bytes, int grid, int64_t stream);
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS): the asm kernel 1's lists in the pre-pass format
-// from the run's lists idx [n, width] int32 (top-k, or union lists with umask [n, width] uint8 and
-// their lens): rows [n, width] (a row outside [0, num_kv) becomes the list's first row, or 0, with
-// no bits), meta [n] int4 (the M96 kernel 1's tiles) and, unless 0, vmeta [n] int4
-// (dkv_partial_v2's on the M96 items); umask 0: tokens, lens [n] = width written. width a multiple
-// of 4; idx, rows, meta and vmeta 16-byte aligned.
-int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int num_kv, int64_t rows,
-                            int64_t lens, int64_t meta, int64_t vmeta, int64_t stream);
+// from the run's lists idx [n, width] int32 (rows ld >= width apart; top-k, or union lists with
+// umask [n, width] uint8 at the same stride and their lens): rows [n, width] (a row outside [0,
+// num_kv) becomes the list's first row, or 0, with no bits), unless 0 out [n, width] (the lists),
+// meta [n] int4 (the M96 kernel 1's tiles) and, unless 0, vmeta [n] int4 (dkv_partial_v2's on the
+// M96 items); umask 0: tokens, lens [n] = width written. width and ld multiples of 4; idx, rows,
+// out, meta and vmeta 16-byte aligned.
+int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int ld, int num_kv,
+                            int64_t rows, int64_t out, int64_t lens, int64_t meta, int64_t vmeta,
+                            int64_t stream);
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS), with AITER_OPUS_V2=1: dkv_partial_v2 is the
 // dkv_partial of pairs of the asm kernel 1's lists over their unions in the group layout (meta
 // (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh; mode 1 / 2: the M96
@@ -107,12 +109,12 @@ int sparse_mla_bwd_pair_prepass(int64_t topk, int num_tokens, int topk_k, int to
                                 int64_t uni, int64_t meta, int list_stride, int union_stride,
                                 int64_t stream);
 // union_pairs (gfx1250, sparse_mla_bwd_gfx1250_pair.cu): the same layout from OPUS's union lists
-// of items 2p and 2p + 1 (sparse_mla_bwd_union's uidx / umask [n_items, lp], ulen; n_items even,
-// lp a multiple of 64 up to 16384, num_kv <= 81600): rows1 [n_items, lp + 64], lens1 [n_items],
-// uni [n_items / 2, union_stride >= 2 lp, a multiple of 4] and meta [n_items / 2] int4; uidx,
-// umask, rows1 and uni 16-byte aligned.
+// of items 2p and 2p + 1 (sparse_mla_bwd_union's uidx / umask [n_items, lp], rows ld >= lp apart,
+// ulen; n_items even, lp and ld multiples of 64, lp up to 16384, num_kv <= 81600): rows1 [n_items,
+// lp + 64], lens1 [n_items], uni [n_items / 2, union_stride >= 2 lp, a multiple of 4] and meta
+// [n_items / 2] int4; uidx, umask, rows1 and uni 16-byte aligned.
 int sparse_mla_bwd_union_pairs(int64_t uidx, int64_t umask, int64_t ulen, int n_items, int lp,
-                               int num_kv, int64_t rows1, int64_t lens1, int64_t uni,
+                               int ld, int num_kv, int64_t rows1, int64_t lens1, int64_t uni,
                                int64_t meta, int union_stride, int64_t stream);
 
 // CSR of one chunk: dest[t * topk + slot] (partial row, -1 for masked slots) and row_ptr[num_kv +

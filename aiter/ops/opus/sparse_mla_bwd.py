@@ -310,8 +310,10 @@ def _make_ops(module):
         umask: int,
         n: int,
         width: int,
+        ld: int,
         num_kv: int,
         rows: int,
+        out: int,
         lens: int,
         meta: int,
         vmeta: int,
@@ -363,6 +365,7 @@ def _make_ops(module):
         ulen: int,
         n_items: int,
         lp: int,
+        ld: int,
         num_kv: int,
         rows1: int,
         lens1: int,
@@ -819,7 +822,8 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
     """q / o / do / lse as items [n, g H, ...] (_items: the tokens past T zero, lse +inf so that
     their P is 0) and the items' union lists (sparse_mla_bwd_union) cut to the longest one (a
     second host sync): the fewest seg segments of at most seg_len entries that hold it, each of
-    whole TOPK_ALIGN blocks.
+    whole TOPK_ALIGN blocks; with ``force`` as views of the union kernel's [n, seg * seg_len]
+    output (the arguments' seg), which _k1_inputs' list builders read in place.
     Returns them and (umask, ulen, H, seg) for _run, or None when the lists of UNION_SAMPLE evenly
     spaced items (one host sync; all items' lists follow it) are less than a third shorter than
     their tokens' top-k lists: the g H rows of an item then cost dq more than the dropped partial
@@ -858,8 +862,9 @@ def _union_items(ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force
         longest = int(ulen.max())
         seg = max(1, -(-longest // seg_len))
         w = seg * max(TOPK_ALIGN, -(-longest // (TOPK_ALIGN * seg)) * TOPK_ALIGN)
-        uidx = uidx[:, :w].contiguous()
-        umask = umask[:, :w].contiguous()
+        uidx, umask = uidx[:, :w], umask[:, :w]
+        if not force:  # dq_union and the CSR read them at width w
+            uidx, umask = uidx.contiguous(), umask.contiguous()
     if e:
         e[1].record()
         timers.setdefault("union", []).append(tuple(e))
@@ -927,8 +932,11 @@ def _k1_inputs(
     tensors become the lists' [T / g, g H, ...]); the run's top-k becomes the pairs' unions [pairs,
     U] and the meta theirs, (a_blk, 0, b0, b_blk). token_rows: the o / do rows holding tokens
     (ODO's; a short last union item's rows past them are left to kernel 1's row bound), else all.
+    Union lists (items) are read where _union_items left them (their rows lp apart); without
+    pairs, k1_lists also copies them to the run's top-k [n, width].
     """
-    q, o, do, lse, idx = (t.contiguous() for t in run)
+    q, o, do, lse = (t.contiguous() for t in run[:4])
+    idx = run[4] if items else run[4].contiguous()
     e = (
         [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         if timers is not None
@@ -946,7 +954,8 @@ def _k1_inputs(
         out = (rows.data_ptr(), lens.data_ptr(), uni.data_ptr(), meta.data_ptr())
         if items:
             umask, ulen = items[:2]
-            args = (idx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), 2 * n, L, num_kv)
+            args = (idx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), 2 * n, L)
+            args += (idx.stride(0), num_kv)
             _check(ops.union_pairs(*args, *out, U, stream), "union_pairs")
         else:
             T, K = idx.shape
@@ -958,13 +967,15 @@ def _k1_inputs(
     else:
         n = lists = idx.shape[0]
         umask, lens = items[:2] if items else (None, idx.new_empty(n))
-        rows, meta = torch.empty_like(idx), idx.new_empty((n, 4))
+        rows, meta = idx.new_empty(idx.shape), idx.new_empty((n, 4))
+        cut = idx.new_empty(idx.shape) if items else None
         vmeta = idx.new_empty((n, 4)) if vmeta else None
         mask = 0 if umask is None else umask.data_ptr()
-        args = (idx.data_ptr(), mask, n, idx.shape[1], num_kv, rows.data_ptr())
-        vptr = 0 if vmeta is None else vmeta.data_ptr()
-        args += (lens.data_ptr(), meta.data_ptr(), vptr, stream)
+        args = (idx.data_ptr(), mask, n, idx.shape[1], idx.stride(0), num_kv)
+        args += (rows.data_ptr(), 0 if cut is None else cut.data_ptr(), lens.data_ptr())
+        args += (meta.data_ptr(), 0 if vmeta is None else vmeta.data_ptr(), stream)
         _check(ops.k1_lists(*args), "k1_lists")
+        idx = idx if cut is None else cut
     delta = torch.empty((lists, q.shape[1]), dtype=torch.float32, device=q.device)
     n = token_rows or delta.numel()
     args = (o.data_ptr(), do.data_ptr(), delta.data_ptr(), n)
@@ -1321,6 +1332,8 @@ def _sparse_mla_bwd_impl(
             k1 = (k1[0], *k1_in[:4])
         else:
             k1 = None
+            if items:  # dq_union and the CSR read the union lists at their width
+                run[4], items = run[4].contiguous(), (items[0].contiguous(), *items[1:])
         rec = (tc, hr, topk) if k1 and hr else None
         v2 = None
         if k1 and hr and v2_on:  # grp96 (MIX on union items)
