@@ -108,8 +108,9 @@ int sparse_mla_bwd_pair_prepass(int64_t topk, int num_tokens, int topk_k, int to
                                 int64_t stream);
 // union_pairs (gfx1250, sparse_mla_bwd_gfx1250_pair.cu): the same layout from OPUS's union lists
 // of items 2p and 2p + 1 (sparse_mla_bwd_union's uidx / umask [n_items, lp], ulen; n_items even,
-// lp a multiple of 64, num_kv <= 81600): rows1 [n_items, lp + 64], lens1 [n_items], uni
-// [n_items / 2, union_stride >= 2 lp] and meta [n_items / 2] int4.
+// lp a multiple of 64 up to 16384, num_kv <= 81600): rows1 [n_items, lp + 64], lens1 [n_items],
+// uni [n_items / 2, union_stride >= 2 lp, a multiple of 4] and meta [n_items / 2] int4; uidx,
+// umask, rows1 and uni 16-byte aligned.
 int sparse_mla_bwd_union_pairs(int64_t uidx, int64_t umask, int64_t ulen, int n_items, int lp,
                                int num_kv, int64_t rows1, int64_t lens1, int64_t uni,
                                int64_t meta, int union_stride, int64_t stream);

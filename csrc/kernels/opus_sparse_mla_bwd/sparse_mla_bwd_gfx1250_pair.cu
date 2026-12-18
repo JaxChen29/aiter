@@ -280,151 +280,218 @@ __global__ __launch_bounds__((1 << M) / KPT) void pair_prepass_kernel(const int*
     meta[item]          = make_int4((na + 63) / 64, 0, b0, (blen + 63) / 64);
 }
 
+// Inclusive sum over the lanes of a wave32: DPP row_shr 1, 2, 4, 8 within each row of 16 lanes (a
+// lane whose source is outside its row adds old = 0), then the low row's sum into the high row
+__device__ __forceinline__ int wave_sum_incl(int x, int lane)
+{
+    x += __builtin_amdgcn_update_dpp(0, x, 0x111, 0xF, 0xF, false);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x112, 0xF, 0xF, false);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x114, 0xF, 0xF, false);
+    x += __builtin_amdgcn_update_dpp(0, x, 0x118, 0xF, 0xF, false);
+    return x + (lane >= 16 ? __builtin_amdgcn_readlane(x, 15) : 0);
+}
+
 // Pairs of OPUS's union lists (items 2p and 2p + 1: their distinct rows in order with their
 // tokens' bits, then the repeated slots with one bit each, -1 past ulen) in the same layout: a
 // distinct row of both lists is a shared entry, every other entry (the repeats too) its list's own,
-// each class in list order; the pads are the list's first row (b: else a's). One workgroup a pair:
-// b's distinct rows' bits go to an LDS byte map over the KV rows and a's distinct rows to a bitmap,
-// a lookup classes each entry, a block reduction counts the classes and rounds of block scans place
-// them.
-template <int BlockSize>
-__global__ __launch_bounds__(BlockSize) void union_pairs_kernel(const int* __restrict__ uidx,
-                                                                 const uint8_t* __restrict__ umask,
-                                                                 const int* __restrict__ ulen,
-                                                                 int n_items,
-                                                                 int lp,
-                                                                 int num_kv,
-                                                                 int union_stride,
-                                                                 int* __restrict__ rows1,
-                                                                 int* __restrict__ lens1,
-                                                                 int* __restrict__ uni,
-                                                                 int4* __restrict__ meta)
+// each class in list order; the pads are the list's first row (b: else a's). One workgroup a pair,
+// E slots of each list a thread, loaded once: the lists' distinct rows go to two LDS bitmaps over
+// the KV rows, a lookup in the other list's map classes each entry, one block scan of the class
+// counts places the entries in LDS and 16-byte stores write the outputs from there. A shared row's
+// b bits come from b's own entry of it: the shared rows are in row order in both lists, so b's k-th
+// is the union's entry A + k. Waves a SIMD: 2 workgroups of 1024 or 768 threads, 4 of 512 (1 at
+// E 16: its LDS).
+template <int BlockSize, int E>
+__global__ __launch_bounds__(BlockSize)
+    __attribute__((amdgpu_waves_per_eu(E == 16 ? 8 : BlockSize == 768 ? 12 : 16))) void
+    union_pairs_kernel(const int* __restrict__ uidx,
+                       const uint8_t* __restrict__ umask,
+                       const int* __restrict__ ulen,
+                       int n_items,
+                       int lp,
+                       int num_kv,
+                       int union_stride,
+                       int* __restrict__ rows1,
+                       int* __restrict__ lens1,
+                       int* __restrict__ uni,
+                       int4* __restrict__ meta)
 {
-    using scan_t = rocprim::block_scan<uint64_t, BlockSize>;
-    // byte r % 4 of bmap word r / 4: b's bits of distinct row r; bit r % 32 of amap word r / 32:
-    // r is a distinct row of a
-    __shared__ unsigned bmap[kUnionKvMax / 4];
-    __shared__ unsigned amap[kUnionKvMax / 32];
-    __shared__ typename scan_t::storage_type storage;
-    __shared__ int dist[2], cnt[3];
-    const int p = blockIdx.x, tid = threadIdx.x;
-    if(2 * p + 1 >= n_items || num_kv > kUnionKvMax) // launch guards: a bad launch exits
-        return;
-    const int* ua        = uidx + static_cast<int64_t>(2 * p) * lp;
-    const int* ub        = ua + lp;
-    const uint8_t* ma    = umask + static_cast<int64_t>(2 * p) * lp;
-    const uint8_t* mb    = ma + lp;
-    const int la         = min(max(ulen[2 * p], 0), lp), lb = min(max(ulen[2 * p + 1], 0), lp);
-    const uint8_t* bbits = reinterpret_cast<const uint8_t*>(bmap);
-    if(tid == 0)
+    constexpr int N = E * BlockSize, NW = BlockSize / 32, MW = (kUnionKvMax / 32 + 3) & ~3;
+    using mask_t = std::conditional_t<E == 4, unsigned, std::conditional_t<E == 8, uint2, uint4>>;
+    static_assert(E == 4 || E == 8 || E == 16); // mask_t: a thread's E bits bytes
+    // bit r % 32 of word r / 32: r is a distinct row of a (amap), of b with bits (bmap)
+    __shared__ alignas(16) unsigned amap[MW], bmap[MW];
+    // the union's entries from 0 (a's list's, then b's own) and b's list's slots [sh, sh + nb) from
+    // 2N; then a slot a lane for the stores of no entry
+    __shared__ alignas(16) unsigned stage[3 * N + 64 + 32];
+    __shared__ int brk[2][NW];  // each wave's first slot whose row is not above the previous one
+    __shared__ int wsum[2][NW]; // each wave's counts of a's and b's slots: own | shared << 16
+    const int p = blockIdx.x, tid = threadIdx.x, lane = tid % 32, w = tid / 32, i0 = E * tid;
+    if(2 * p + 1 >= n_items || num_kv < 1 || num_kv > kUnionKvMax || lp > N || lp % 64)
+        return; // launch guards: a bad launch exits
+    const int* const ua     = uidx + static_cast<int64_t>(2 * p) * lp; // b's list follows a's
+    const uint8_t* const ma = umask + static_cast<int64_t>(2 * p) * lp;
+    const int len[2] = {min(max(ulen[2 * p], 0), lp), min(max(ulen[2 * p + 1], 0), lp)};
+    const int f0 = ua[0], f1 = ua[lp]; // the lists' first rows: the pads
+    // slots i0 .. i0 + E - 1 of list l (1: b), both lists' loads in flight at once; a thread past a
+    // list reads its first slots (one cached line a wave), so that no load waits behind a branch
+    int r[2][E], prev[2];
+    mask_t m[2];
+#pragma unroll
+    for(int l = 0; l < 2; ++l)
     {
-        dist[0] = la;
-        dist[1] = lb;
-        cnt[0]  = cnt[1] = cnt[2] = 0;
-    }
-    for(int w = tid; w < (num_kv + 3) / 4; w += BlockSize)
-        bmap[w] = 0;
-    for(int w = tid; w < (num_kv + 31) / 32; w += BlockSize)
-        amap[w] = 0;
-    __syncthreads();
-    // the distinct rows end where the rows stop increasing (a repeat is of a row already listed)
-    for(int i = 1 + tid; i < la; i += BlockSize)
-        if(ua[i] <= ua[i - 1])
-            atomicMin(&dist[0], i);
-    for(int j = 1 + tid; j < lb; j += BlockSize)
-        if(ub[j] <= ub[j - 1])
-            atomicMin(&dist[1], j);
-    __syncthreads();
-    const int da = dist[0], db = dist[1];
-    for(int j = tid; j < db; j += BlockSize)
-        if(static_cast<unsigned>(ub[j]) < static_cast<unsigned>(num_kv))
-            reinterpret_cast<uint8_t*>(bmap)[ub[j]] = mb[j];
-    for(int i = tid; i < da; i += BlockSize)
-        if(static_cast<unsigned>(ua[i]) < static_cast<unsigned>(num_kv))
-            atomicOr(&amap[ua[i] >> 5], 1u << (ua[i] & 31));
-    __syncthreads();
-    // entry c of the pair (a's la, then b's lb): its class (1 a's own, 3 shared, 2 b's own, 0 none:
-    // a shared row's b entry, or a row outside the pool), row and kernel 1's entries in a's / b's
-    // lists
-    auto entry = [&](int c, int& r, unsigned& ea, unsigned& eb) {
-        if(c < la)
+        const int s = i0 < len[l] ? i0 : 0;
+#pragma unroll
+        for(int q = 0; q < E / 4; ++q)
         {
-            r = ua[c];
-            if(static_cast<unsigned>(r) >= static_cast<unsigned>(num_kv))
-                return 0;
-            const unsigned m = c < da ? bbits[r] : 0;
-            ea               = static_cast<unsigned>(r) | static_cast<unsigned>(ma[c]) << kRowBits;
-            eb               = static_cast<unsigned>(r) | m << kRowBits;
-            return m ? 3 : 1;
+            const int4 v    = *reinterpret_cast<const int4*>(ua + l * lp + s + 4 * q);
+            r[l][4 * q]     = v.x;
+            r[l][4 * q + 1] = v.y;
+            r[l][4 * q + 2] = v.z;
+            r[l][4 * q + 3] = v.w;
         }
-        const int j = c - la;
-        r           = ub[j];
-        if(static_cast<unsigned>(r) >= static_cast<unsigned>(num_kv) ||
-           (j < db && amap[r >> 5] >> (r & 31) & 1))
-            return 0;
-        eb = static_cast<unsigned>(r) | static_cast<unsigned>(mb[j]) << kRowBits;
-        return 2;
-    };
-    int n1 = 0, n3 = 0, n2 = 0;
-    for(int c = tid; c < la + lb; c += BlockSize)
-    {
-        int r;
-        unsigned ea, eb;
-        const int k = entry(c, r, ea, eb);
-        n1 += k == 1;
-        n3 += k == 3;
-        n2 += k == 2;
+        m[l]    = *reinterpret_cast<const mask_t*>(ma + l * lp + s);
+        prev[l] = ua[l * lp + max(s - 1, 0)];
     }
-    atomicAdd(&cnt[0], n1);
-    atomicAdd(&cnt[1], n3);
-    atomicAdd(&cnt[2], n2);
+    // the maps cleared while the loads fly
+    const int words = ((num_kv + 31) / 32 + 3) & ~3; // the maps' words, whole quads
+    for(int i = 4 * tid; i < words; i += 4 * BlockSize)
+    {
+        *reinterpret_cast<uint4*>(amap + i) = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(bmap + i) = make_uint4(0, 0, 0, 0);
+    }
+    // the slots as row | bits << 24, kNone past the list or for a row outside the pool; the
+    // distinct rows end at the first slot whose row is not above the last
+    unsigned x[2][E];
+#pragma unroll
+    for(int l = 0; l < 2; ++l)
+    {
+        int first = len[l];
+#pragma unroll
+        for(int k = E - 1; k >= 0; --k)
+            first = ((i0 + k >= 1) & (i0 + k < len[l]) & (r[l][k] <= (k ? r[l][k - 1] : prev[l])))
+                        ? i0 + k
+                        : first;
+        const uint64_t has = __ballot(first < len[l]);
+        if(lane == 0)
+            brk[l][w] = has ? __builtin_amdgcn_readlane(first, __builtin_ctzll(has)) : len[l];
+        const unsigned* const mw = reinterpret_cast<const unsigned*>(&m[l]);
+#pragma unroll
+        for(int k = 0; k < E; ++k)
+        {
+            const unsigned row = static_cast<unsigned>(r[l][k]);
+            x[l][k] = ((i0 + k < len[l]) & (row < static_cast<unsigned>(num_kv)))
+                          ? row | (mw[k / 4] >> 8 * (k % 4) & 0xFF) << kRowBits
+                          : kNone;
+        }
+    }
     __syncthreads();
-    const int A = cnt[0], S = cnt[1], B = cnt[2], na = A + S, nb = S + B, b0 = A / 64,
+    // a list's distinct rows end at its first wave's break (lane u: wave u's)
+    const int bk[2] = {brk[0][lane % NW], brk[1][lane % NW]};
+    int d[2];
+#pragma unroll
+    for(int l = 0; l < 2; ++l)
+    {
+        const uint64_t has = __ballot(lane < NW && bk[l] < len[l]);
+        d[l] = has ? __builtin_amdgcn_readlane(bk[l], __builtin_ctzll(has)) : len[l];
+    }
+    const int da = d[0], db = d[1];
+#pragma unroll
+    for(int k = 0; k < E; ++k)
+    {
+        const unsigned va = x[0][k], vb = x[1][k];
+        if((i0 + k < da) & (va != kNone))
+            atomicOr(&amap[(va & kRowMask) >> 5], 1u << (va & 31));
+        if((i0 + k < db) & (vb != kNone) & (vb >> kRowBits != 0))
+            atomicOr(&bmap[(vb & kRowMask) >> 5], 1u << (vb & 31));
+    }
+    __syncthreads();
+    // slot k of list l, bits 2k, 2k + 1 of cls[l]: 1 its own, 2 shared (b's: with bits), 0 none or
+    // b's shared without bits; c[l]: the thread's own | shared << 16. Every slot looks its row up
+    // (kNone: row 0), so that no lookup waits behind a branch.
+    unsigned cls[2] = {0, 0};
+    int c[2] = {0, 0};
+#pragma unroll
+    for(int l = 0; l < 2; ++l)
+#pragma unroll
+        for(int k = 0; k < E; ++k)
+        {
+            const unsigned v = x[l][k], r = v == kNone ? 0 : v & kRowMask, ok = v != kNone;
+            const unsigned in =
+                (i0 + k < (l ? db : da)) & ((l ? amap : bmap)[r >> 5] >> (r & 31)) & ok;
+            const unsigned t = l ? (ok & ~in) | (in & (v >> kRowBits != 0)) << 1 : ok + in;
+            cls[l] |= t << 2 * k;
+            c[l] += (t & 1) + (t >> 1 << 16);
+        }
+    const int s0 = wave_sum_incl(c[0], lane), s1 = wave_sum_incl(c[1], lane);
+    if(lane == 31)
+    {
+        wsum[0][w] = s0;
+        wsum[1][w] = s1;
+    }
+    __syncthreads();
+    // the waves' counts scanned over the lanes (lane u: wave u's): the totals, the earlier waves'
+    const int y0 = wsum[0][lane % NW], y1 = wsum[1][lane % NW];
+    const int z0 = wave_sum_incl(lane < NW ? y0 : 0, lane),
+              z1 = wave_sum_incl(lane < NW ? y1 : 0, lane);
+    const int t0 = __builtin_amdgcn_readlane(z0, 31), t1 = __builtin_amdgcn_readlane(z1, 31);
+    const int o0 = s0 - c[0] + (w ? __builtin_amdgcn_readlane(z0, w - 1) : 0),
+              o1 = s1 - c[1] + (w ? __builtin_amdgcn_readlane(z1, w - 1) : 0);
+    const int A = t0 & 0xFFFF, S = t0 >> 16, B = t1 & 0xFFFF, na = A + S, nb = S + B, b0 = A / 64,
               sh = A - 64 * b0, L1 = lp + 64;
-    int* const up = uni + static_cast<int64_t>(p) * union_stride;
-    int* const pa = rows1 + static_cast<int64_t>(2 * p) * L1;
-    int* const pb = pa + L1;
-    // rounds of BlockSize entries: each class's slots follow the previous rounds'
-    constexpr uint64_t kField = (1 << 21) - 1; // the counts at bits 0, 21 and 42
-    int o1 = 0, o3 = A, o2 = na;
-    for(int c0 = 0; c0 < la + lb; c0 += BlockSize)
+    // each class after the earlier threads': a's own from 0, the shared from A, b's own from na (in
+    // the union and in b's list, which holds union entry q at sb[q])
+    unsigned* const sb    = stage + 2 * N - 64 * b0;
+    unsigned* const spare = stage + 3 * N + 64 + lane;
+    int q1 = o0 & 0xFFFF, q3 = A + (o0 >> 16), q2 = na + (o1 & 0xFFFF), q4 = A + (o1 >> 16);
+#pragma unroll
+    for(int k = 0; k < E; ++k)
     {
-        int r = 0;
-        unsigned ea = 0, eb = 0;
-        const int k = c0 + tid < la + lb ? entry(c0 + tid, r, ea, eb) : 0;
-        uint64_t end, all;
-        scan_t().inclusive_scan(uint64_t(k == 1) | uint64_t(k == 3) << 21 | uint64_t(k == 2) << 42,
-                                end,
-                                all,
-                                storage);
-        if(k)
-        {
-            const int q = k == 1   ? o1 + static_cast<int>(end & kField) - 1
-                          : k == 3 ? o3 + static_cast<int>(end >> 21 & kField) - 1
-                                   : o2 + static_cast<int>(end >> 42) - 1;
-            up[q] = r;
-            if(k != 2)
-                pa[q] = static_cast<int>(ea);
-            if(k != 1)
-                pb[q - 64 * b0] = static_cast<int>(eb);
-        }
-        o1 += static_cast<int>(all & kField);
-        o3 += static_cast<int>(all >> 21 & kField);
-        o2 += static_cast<int>(all >> 42);
-        __syncthreads(); // the scan's storage is reused
+        const unsigned ka = cls[0] >> 2 * k & 3, kb = cls[1] >> 2 * k & 3;
+        *(ka == 1 ? stage + q1 : ka == 2 ? stage + q3 : spare) = x[0][k];
+        *(kb == 1 ? stage + q2 : spare)                        = x[1][k];
+        *(kb == 1 ? sb + q2 : kb == 2 ? sb + q4 : spare)       = x[1][k];
+        q1 += ka == 1;
+        q3 += ka == 2;
+        q2 += kb == 1;
+        q4 += kb == 2;
     }
-    const int fa = la ? ua[0] : lb ? ub[0] : 0, fb = lb ? ub[0] : fa, blen = nb ? sh + nb : 0;
-    for(int s = tid; s < L1; s += BlockSize)
+    __syncthreads();
+    // the outputs, quad j (entries 4j .. 4j + 3) at a time from LDS: the union (rows, -1 past
+    // na + B), kernel 1's list a (its first row past na) and b (its first row out of [sh, sh + nb))
+    const uint4* const qu = reinterpret_cast<const uint4*>(stage);
+    const uint4* const qb = reinterpret_cast<const uint4*>(stage + 2 * N);
+    auto e = [](unsigned y, int i, int lo, int hi, int pad) {
+        return i >= lo && i < hi ? static_cast<int>(y) : pad;
+    };
+    int4* const up = reinterpret_cast<int4*>(uni + static_cast<int64_t>(p) * union_stride);
+    for(int j = tid; j < union_stride / 4; j += BlockSize)
     {
-        if(s >= na)
-            pa[s] = fa;
-        if(s < sh || s >= sh + nb)
-            pb[s] = fb;
+        const uint4 v = qu[min(j, N / 2 - 1)];
+        const int i   = 4 * j, n = na + B;
+        up[j]         = make_int4(e(v.x & kRowMask, i, 0, n, -1),
+                          e(v.y & kRowMask, i + 1, 0, n, -1),
+                          e(v.z & kRowMask, i + 2, 0, n, -1),
+                          e(v.w & kRowMask, i + 3, 0, n, -1));
     }
-    for(int s = na + B + tid; s < union_stride; s += BlockSize)
-        up[s] = -1;
+    int4* const pa = reinterpret_cast<int4*>(rows1 + static_cast<int64_t>(2 * p) * L1);
+    const int fa = len[0] ? f0 : len[1] ? f1 : 0, fb = len[1] ? f1 : fa;
+    for(int j = tid; j < L1 / 4; j += BlockSize)
+    {
+        const uint4 va = qu[j], vb = qb[j];
+        const int i    = 4 * j;
+        pa[j]          = make_int4(e(va.x, i, 0, na, fa),
+                          e(va.y, i + 1, 0, na, fa),
+                          e(va.z, i + 2, 0, na, fa),
+                          e(va.w, i + 3, 0, na, fa));
+        pa[L1 / 4 + j] = make_int4(e(vb.x, i, sh, sh + nb, fb),
+                                   e(vb.y, i + 1, sh, sh + nb, fb),
+                                   e(vb.z, i + 2, sh, sh + nb, fb),
+                                   e(vb.w, i + 3, sh, sh + nb, fb));
+    }
     if(tid)
         return;
+    const int blen = nb ? sh + nb : 0;
     lens1[2 * p]     = max((na + 63) & ~63, 64);
     lens1[2 * p + 1] = max((blen + 63) & ~63, 64);
     meta[p]          = make_int4((na + 63) / 64, 0, b0, (blen + 63) / 64);
@@ -517,24 +584,36 @@ int sparse_mla_bwd_union_pairs(int64_t uidx,
                                int union_stride,
                                int64_t stream)
 {
-    if(n_items < 2 || n_items % 2 || lp < 64 || lp % 64 || num_kv < 1 || num_kv > kUnionKvMax ||
-       union_stride < 2 * lp)
+    if(n_items < 2 || n_items % 2 || lp < 64 || lp % 64 || lp > 16384 || num_kv < 1 ||
+       num_kv > kUnionKvMax || union_stride < 2 * lp || union_stride % 4 ||
+       (uidx | umask | rows1 | uni) % 16)
         return SPARSE_MLA_BWD_ERR_ARGS;
-    hipLaunchKernelGGL(union_pairs_kernel<1024>,
-                       dim3(n_items / 2),
-                       dim3(1024),
-                       0,
-                       reinterpret_cast<hipStream_t>(static_cast<intptr_t>(stream)),
-                       reinterpret_cast<const int*>(uidx),
-                       reinterpret_cast<const uint8_t*>(umask),
-                       reinterpret_cast<const int*>(ulen),
-                       n_items,
-                       lp,
-                       num_kv,
-                       union_stride,
-                       reinterpret_cast<int*>(rows1),
-                       reinterpret_cast<int*>(lens1),
-                       reinterpret_cast<int*>(uni),
-                       reinterpret_cast<int4*>(meta));
+    auto run = [&](auto kernel, int block_size) {
+        hipLaunchKernelGGL(kernel,
+                           dim3(n_items / 2),
+                           dim3(block_size),
+                           0,
+                           reinterpret_cast<hipStream_t>(static_cast<intptr_t>(stream)),
+                           reinterpret_cast<const int*>(uidx),
+                           reinterpret_cast<const uint8_t*>(umask),
+                           reinterpret_cast<const int*>(ulen),
+                           n_items,
+                           lp,
+                           num_kv,
+                           union_stride,
+                           reinterpret_cast<int*>(rows1),
+                           reinterpret_cast<int*>(lens1),
+                           reinterpret_cast<int*>(uni),
+                           reinterpret_cast<int4*>(meta));
+    };
+    // E slots of each list a thread; at E 8, 64 VGPRs: 4 workgroups of 512 a WGP, 2 of 768 or 1024
+    if(lp <= 4096)
+        run(union_pairs_kernel<512, 8>, 512);
+    else if(lp <= 6144)
+        run(union_pairs_kernel<768, 8>, 768);
+    else if(lp <= 8192)
+        run(union_pairs_kernel<1024, 8>, 1024);
+    else
+        run(union_pairs_kernel<1024, 16>, 1024);
     return static_cast<int>(hipGetLastError());
 }
