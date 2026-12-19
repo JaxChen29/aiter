@@ -479,7 +479,8 @@ int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int ld
 
 // v2's dkv_partial (Q/K 576, bf16 partial rows) on pairs of the asm kernel 1's lists in the group
 // layout: unit u (num_tokens / seg of them) is a pair of lists over its union of seg x topk slots
-// (dest from u seg topk; -1: trash), meta[u] = (a_blk, 0, b0, b_blk); list t's RF records at
+// (dest from u seg topk; -1: a trash row; the partial buffer holds num_tokens topk rows and
+// PARTIAL_TRASH_ROWS + 1 past them), meta[u] = (a_blk, 0, b0, b_blk); list t's RF records at
 // (2 u + t) topk_tok 64 heads, its record block r is union block r (t = 0) or b0 + r; the unit's
 // q / do rows from u q_rows, list 1's from row b_row, those from row `rows` on (past a short last
 // union item's tokens) read as 0. mode 0: lists of 64 record heads (rows past 64 + b_row are not
@@ -490,7 +491,8 @@ int sparse_mla_bwd_dkv_partial_v2(int64_t q, int64_t dout, int64_t p, int64_t ds
                                   int rows, int64_t stream) {
     if (seg < 1 || num_tokens < seg || num_tokens % seg || topk < 64 || topk % 64 ||
         topk_tok < 64 || topk_tok % 64 || b_row < 1 || b_row > 64 || q_rows < b_row || mode < 0 ||
-        mode > 2 || rows < 1 || rows > num_tokens / seg * q_rows)
+        mode > 2 || rows < 1 || rows > num_tokens / seg * q_rows ||
+        (int64_t)num_tokens * topk > 0x7fffffff - g1250::PARTIAL_TRASH_ROWS)
         return SPARSE_MLA_BWD_ERR_ARGS;
     const sparse_mla_bwd_dkv_partial_kargs kargs{ptr_of<const bf16_t>(q),
                                                  ptr_of<const bf16_t>(dout),

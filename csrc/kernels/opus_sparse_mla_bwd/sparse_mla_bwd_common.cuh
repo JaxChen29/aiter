@@ -84,9 +84,11 @@ struct sparse_mla_bwd_dkv_partial_kargs {
     const opus::bf16_t* ptr_ds;
     // [T * topk]: partial row of (t, slot) in CSR (KV row, token) order; -1 = masked slot
     const int* ptr_dest;
-    // [n_valid, D_qk] bf16 (fp32 with partial_f32), rows grouped by KV row
+    // [n_valid, D_qk] bf16 (fp32 with partial_f32), rows grouped by KV row; gfx1250's
+    // dkv_partial_v2 writes the rows of masked slots to trash rows past num_tokens topk rows
     void* ptr_partial;
-    // 36,864 B: the rows of masked slots (never read), so the partial-row stores need no branch
+    // 36,864 B: the rows of masked slots (never read) of the other dkv_partial kernels, so their
+    // partial-row stores need no branch
     void* ptr_trash;
     int num_tokens;
     int num_heads;

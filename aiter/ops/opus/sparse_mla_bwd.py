@@ -82,6 +82,9 @@ CHUNK_ENTRIES_DEFAULT = 4352 * 2048
 # ... with the asm kernel 1: the fewest chunks whose workspace (_ws_bytes) stays within this, the bound that 4 GiB
 # of P / dS records a chunk set on the pair path before (kernel 1 addresses an item's records from a 64-bit base)
 WORKSPACE_MAX = 52 * 2**30
+# The partial-row buffer's rows past a chunk's tc x top-k: dkv_partial_v2's TDM trash rows (its masked slots,
+# 64 sets of 32) and a slack row
+PARTIAL_EXTRA_ROWS = 64 * 32 + 1
 STRIDE_MAX = 2**31 - 1  # the kernels take strides as int32
 KV_BYTES_MAX = 2**32  # the KV gather uses 32-bit buffer offsets
 HEAD_SPAN_MAX = (
@@ -713,7 +716,8 @@ def _fewest(k, last, bounds, fits):
 def _ws_bytes(ops, num_kv, tc, topk, rec, chunks):
     """The bytes of _alloc's buffers that grow with the chunks on the asm kernel 1's paths (Q/K
     576, bf16 partial rows): the P / dS records ``rec`` (two chunks' with more than one), the
-    partial rows, CSR and reduce buffers of chunks of at most tc CSR tokens of topk entries, and
+    partial rows (and PARTIAL_EXTRA_ROWS past them), CSR and reduce buffers of chunks of at most
+    tc CSR tokens of topk entries, and
     the fp32 dKV sum of more than one chunk."""
     n, d = tc * topk, 576
     if num_kv <= CSR_KV_MAX and tc <= CSR_TOKENS_MAX:
@@ -723,7 +727,7 @@ def _ws_bytes(ops, num_kv, tc, topk, rec, chunks):
     records = 4 * min(chunks, 2) * rec[0] * rec[1] * rec[2]
     acc = 4 * d * num_kv if chunks > 1 else 0
     reduce = 4 * d * ops.dkv_reduce_ws_rows(n, num_kv, d)
-    return records + (2 * d + 4) * n + reduce + csr + acc
+    return records + (2 * d + 4) * n + 2 * d * PARTIAL_EXTRA_ROWS + reduce + csr + acc
 
 
 def _alloc(
@@ -752,7 +756,7 @@ def _alloc(
         "p": torch.empty((nrec, *rec), dtype=torch.bfloat16, device=device),
         "ds": torch.empty((nrec, *rec), dtype=torch.bfloat16, device=device),
         "partial": torch.empty(
-            (tc, topk, d_qk),
+            (tc * topk + PARTIAL_EXTRA_ROWS, d_qk),
             dtype=torch.float32 if fp32_partial else torch.bfloat16,
             device=device,
         ),

@@ -7,7 +7,7 @@
 // blocks 0 .. a_blk - 1 and list 1 over blocks b0 .. b0 + b_blk - 1 (meta: a_blk, 0, b0, b_blk).
 // Only the present lists' used head quarters are copied, into compact LDS slots (an absent list's
 // quarter of a MIX group reads zeros); the WMMAs run in 3 + 2 column tiles, and the bf16 output
-// halves rotate through 4 buffers and go out by non-temporal async stores, as there.
+// halves rotate through 4 buffers and go out by TDM scatter stores, as there.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 
@@ -49,7 +49,9 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
     const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE), half = wave / 4, w = wave % 4;
     const int num_heads = kargs.num_heads;
     // launch guards: a bad launch exits (no lengths from memory beyond these bounds)
-    if (seg <= 0 || kargs.num_tokens <= 0 || kargs.topk <= 0 || topk_tok < 64) return;
+    if (seg <= 0 || kargs.num_tokens <= 0 || kargs.topk <= 0 || topk_tok < 64 ||
+        (long)kargs.num_tokens * kargs.topk > 0x7fffffff - PARTIAL_TRASH_ROWS)
+        return;
     const int units = kargs.num_tokens / seg, qt = opus::block_id_x();
     if (qt >= units) return;   // the item index against the item count
     const int token = qt * seg;
@@ -216,33 +218,18 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
             });
         });
     };
-    constexpr int PIECES = D * 2 / 16, NPC = (PIECES + 31) / 32, SH = 4 * NPC;
-    constexpr int ROW_BYTES = D * 2;
-    const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
-    char* trash = reinterpret_cast<char*>(kargs.ptr_trash) + (qt % 64) * 32 * ROW_BYTES + 16 * lane;
-    auto store_half = [&](int ob, int dest) {
-        static_for<4>([&](auto rc) {
-            const int row = 4 * wave + decltype(rc)::value;
-            const int dr = __builtin_amdgcn_readlane(dest, row);
-            char* dst = dr >= 0 ? reinterpret_cast<char*>(kargs.ptr_partial) +
-                                      (long)dr * ROW_BYTES + 16 * lane
-                                : trash + row * ROW_BYTES;
-            static_for<NPC>([&](auto kc) {
-                constexpr int k = decltype(kc)::value;
-                if (32 * k + lane < PIECES) async_store16<512 * k, 1>(dst, out_lds + ob + row * OP);
-            });
-        });
-    };
+    const partial_row_stores<D, OP> rows_out(kargs, lds_addr(out_smem), qt);
+    auto store_half = [&](int ob, int dest) { rows_out.store(ob, dest, wave); };
 
-    // Async ops of block b, in order: the record copies of block b + 1, the stores of half 0 and of
-    // half 1 (SH each); buffer reuse as in sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh.
+    // Block b's async ops are the record copies of block b + 1, its TDM ops the row stores of
+    // half 0 and half 1; buffer reuse as in sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh.
     int dn0 = dest_tok[lane], dn1 = dest_tok[32 + lane];
     for (int b = 0; b < nblk; ++b) {
         const int x = b % NRB;
         const bool next = b + 1 < nblk;
         const int ob0 = 2 * b % NOB * OUT, ob1 = (2 * b + 1) % NOB * OUT;
-        if (b > 0) wait_async<2 * SH>();   // block b's records: all but block b - 1's stores done
-        else wait_async<0>();
+        wait_async<0>();    // block b's records
+        wait_tensor<2>();   // block b - 2's row stores: its output halves are this block's
         wait_lds();
         lds_barrier();
         const int dest0 = dn0, dest1 = dn1;
@@ -277,7 +264,7 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
         else if (!has_a(b)) body(no{}, yes{});
         else body(yes{}, yes{});
     }
-    wait_async<0>();
+    wait_tensor<0>();   // the last row stores read LDS
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250

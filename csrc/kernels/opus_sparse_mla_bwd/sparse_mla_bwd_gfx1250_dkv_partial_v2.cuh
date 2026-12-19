@@ -8,9 +8,10 @@
 // the present lists' records (kernel 1's C layout) are copied, into compact LDS slots; each key
 // tile runs one pass per present list (its 2 head groups into all 5 column tiles' fp32
 // accumulators, the B fragments two passes ahead).  A tile's C' goes to LDS as bf16; a half (2 key
-// tiles, 32 rows) goes out by non-temporal async stores to the partial row of each slot (dest: the
-// CSR position, -1 for a masked slot, whose row goes to trash).  Halves rotate through 4 buffers,
-// so a block's stores run under the next block's WMMAs with no wait inside a block.
+// tiles, 32 rows) goes out by TDM scatter stores (partial_row_stores) to the partial row of each
+// slot (dest: the CSR position, -1 for a masked slot, whose row goes to a trash row past the
+// slots).  Halves rotate through 4 buffers, so a block's stores run under the next block's WMMAs
+// with no wait inside a block.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 
@@ -39,7 +40,9 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
     const int wave = __builtin_amdgcn_readfirstlane(tid / WAVE), half = wave / 4, w = wave % 4;
     const int num_heads = kargs.num_heads;
     // launch guards: a bad launch exits (no lengths from memory beyond these bounds)
-    if (seg <= 0 || kargs.num_tokens <= 0 || kargs.topk <= 0 || topk_tok < 64) return;
+    if (seg <= 0 || kargs.num_tokens <= 0 || kargs.topk <= 0 || topk_tok < 64 ||
+        (long)kargs.num_tokens * kargs.topk > 0x7fffffff - PARTIAL_TRASH_ROWS)
+        return;
     const int units = kargs.num_tokens / seg, qt = opus::block_id_x();
     if (qt >= units) return;   // the pair index against the pair count
     const int token = qt * seg;
@@ -163,32 +166,14 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
             bo.p[hg] = join(lds16(p + RT), lds16(p + RT + 1024));
         });
     };
-    // half (output buffer ob) to the partial rows: wave w stores rows 4 w .. 4 w + 3, lane l the
-    // 16 B pieces l + 32 k of a row; dest: lane l holds the half's slots l (of its 32).  A masked
-    // slot stores its row to trash row `row` of set qt % 64, so every half issues SH async ops a
-    // wave.
-    constexpr int ROW_BYTES = D * 2, PIECES = ROW_BYTES / 16, NPC = (PIECES + 31) / 32;
-    constexpr int SH = 4 * NPC;
-    const unsigned out_lds = lds_addr(out_smem) + 16 * lane;
-    char* trash = reinterpret_cast<char*>(kargs.ptr_trash) + (qt % 64) * 32 * ROW_BYTES + 16 * lane;
-    auto store_half = [&](int ob, int dest) {
-        static_for<4>([&](auto rc_) {
-            const int row = 4 * wave + decltype(rc_)::value;
-            const int dr = __builtin_amdgcn_readlane(dest, row);
-            char* dst = dr >= 0 ? reinterpret_cast<char*>(kargs.ptr_partial) +
-                                      (long)dr * ROW_BYTES + 16 * lane
-                                : trash + row * ROW_BYTES;
-            static_for<NPC>([&](auto kc) {
-                constexpr int k = decltype(kc)::value;
-                if (32 * k + lane < PIECES) async_store16<512 * k, 1>(dst, out_lds + ob + row * OP);
-            });
-        });
-    };
+    // half (output buffer ob) to the partial rows; dest: lane l holds the half's slot l (of its 32)
+    const partial_row_stores<D, OP> rows_out(kargs, lds_addr(out_smem), qt);
+    auto store_half = [&](int ob, int dest) { rows_out.store(ob, dest, wave); };
     // A block whose passes are lists A... (pass s: slot s's records): tiles 0, 1 into half 0
     // (buffer ob0), barrier, half 0's stores, tiles 2, 3 into half 1 (ob1), barrier, half 1's
-    // stores.  Async ops of block b, in order: the record copies of block b + 1, the stores of half
-    // 0 and of half 1 (SH each).  Half h of block b uses buffer (2 b + h) % NOB, block b - 2's,
-    // whose stores are done when block b's records are (at the block's top).
+    // stores.  Block b's async ops are the record copies of block b + 1, its TDM ops the stores of
+    // half 0 and half 1.  Half h of block b uses buffer (2 b + h) % NOB, block b - 2's, whose
+    // stores are done at the block's top.
     auto body = [&]<int... A>(int x, std::integer_sequence<int, A...>, int ob0, int ob1, int dest0,
                               int dest1) {
         constexpr int NP = sizeof...(A), AS[] = {A...};
@@ -241,8 +226,8 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
         const bool next = b + 1 < nblk;
         const int pmn = next ? mask(b + 1) : 0;
         const int ob0 = 2 * b % NOB * OUT, ob1 = (2 * b + 1) % NOB * OUT;
-        if (b > 0) wait_async<2 * SH>();   // block b's records: all but block b - 1's stores done
-        else wait_async<0>();
+        wait_async<0>();    // block b's records
+        wait_tensor<2>();   // block b - 2's row stores: its output halves are this block's
         wait_lds();
         lds_barrier();   // block b's records visible; the next record and half-0 buffers free
         const int dest0 = dn0, dest1 = dn1;
@@ -255,7 +240,7 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
         else if (pm == 2) body(x, std::integer_sequence<int, 1>{}, ob0, ob1, dest0, dest1);
         else body(x, std::integer_sequence<int, 0, 1>{}, ob0, ob1, dest0, dest1);
     }
-    wait_async<0>();   // the last stores read LDS
+    wait_tensor<0>();   // the last row stores read LDS
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250

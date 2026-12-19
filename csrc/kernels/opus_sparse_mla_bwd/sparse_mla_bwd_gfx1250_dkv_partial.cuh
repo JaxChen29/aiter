@@ -31,6 +31,46 @@ __device__ __forceinline__ unsigned unit_bytes(int u, int stride, int rs, int he
     return (unsigned)(2 * (end < 0 ? 0 : end < all ? end : all));
 }
 
+// v2's partial-row stores (dkv_partial_grp / grp96): a half's 32 bf16 rows, staged in LDS at a
+// pitch of OP = 2 D + 16 bytes, go to their partial rows by TDM scatter stores, waves 0-3 rows
+// 8 w .. 8 w + 7 an op (tensor_store_from_lds with 8 row indices).  The tile is OP / 2 wide and the
+// tensor D, so a row's pad is not written.  The tensor is the launch's num_tokens topk slot rows
+// and PARTIAL_TRASH_ROWS rows past them, which the partial buffer holds too: a masked slot (dest
+// -1), or a dest past the slots, goes to trash row 32 (unit % 64) + its row of the half, so every
+// index lies in the tensor.  A wave keeps at most 3 ops in flight; the caller waits for all but
+// its last 2 (wait_tensor<2>) before it reuses an output half, and for all at the end.
+constexpr unsigned PARTIAL_TRASH_ROWS = 64 * 32;
+template<int D, int OP>
+struct partial_row_stores {
+    using window = opus::tdm<bf16_t, opus::seq<OP / 2, 8>, opus::tdm_traits::gather<32>,
+                             opus::tdm_traits::cache<opus::tdm_traits::make_cache_policy(
+                                 opus::tdm_traits::store_temporal_hint::non_temporal,
+                                 opus::tdm_traits::scope::cu)>>;
+    unsigned slots, trash;
+    window win;
+    __device__ partial_row_stores(const sparse_mla_bwd_dkv_partial_kargs& k, unsigned lds, int unit)
+        : slots(unsigned(k.num_tokens) * unsigned(k.topk)),
+          trash(slots + unsigned(unit % 64) * 32),
+          win(opus::make_tdm<window>(lds, k.ptr_partial, unsigned(D), slots + PARTIAL_TRASH_ROWS,
+                                     (unsigned long)D)) {}
+    // the half at LDS byte offset ob; dest: lane l holds the partial row of the half's slot l
+    __device__ void store(int ob, int dest, int wave) const {
+        if (wave >= 4) return;
+        wait_tensor<2>();
+        auto d = win.make_descriptor(unsigned(ob + 8 * wave * OP) / 2);
+        unsigned ix[8];
+        static_for<8>([&](auto ic) {
+            constexpr int i = decltype(ic)::value;
+            const unsigned dr = unsigned(__builtin_amdgcn_readlane(dest, 8 * wave + i));
+            ix[i] = dr < slots ? dr : trash + unsigned(8 * wave + i);
+        });
+        d.set_tile_dim1(8);
+        d.groups23.group2 = opus::impl::tdm_sgpr4{int(ix[0]), int(ix[1]), int(ix[2]), int(ix[3])};
+        d.groups23.group3 = opus::impl::tdm_sgpr4{int(ix[4]), int(ix[5]), int(ix[6]), int(ix[7])};
+        window::async_store(d);
+    }
+};
+
 template<class T, int HP, bool F32>
 struct dkv_partial_layout {
     static constexpr int NG = (HP + 31) / 32;

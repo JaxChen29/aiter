@@ -95,6 +95,13 @@ template<int N>
 __device__ __forceinline__ void wait_async() {
     __builtin_amdgcn_s_wait_asynccnt(N);
 }
+// the wave's TDM ops (tensor_store_from_lds) but the last N done
+template<int N>
+__device__ __forceinline__ void wait_tensor() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    opus::s_wait_tensorcnt<N>();
+#endif
+}
 // s_wait_asynccnt STEP * min(k, MAXK) for a uniform k >= 0
 template<int STEP, int MAXK>
 __device__ __forceinline__ void wait_async_groups(int k) {
