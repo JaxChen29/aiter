@@ -95,7 +95,7 @@ template<int N>
 __device__ __forceinline__ void wait_async() {
     __builtin_amdgcn_s_wait_asynccnt(N);
 }
-// the wave's TDM ops (tensor_store_from_lds) but the last N done
+// the wave's TDM ops but the last N done
 template<int N>
 __device__ __forceinline__ void wait_tensor() {
 #if defined(__HIP_DEVICE_COMPILE__)

@@ -15,8 +15,9 @@ namespace opus_sparse_mla_bwd::gfx1250 {
 constexpr int REDUCE_WAVE_ITEMS = 256;   // merge items (row ends + entries) per wave
 constexpr int REDUCE_STAGE_ROWS = 8;     // rows staged per CTA for the burst write
 constexpr int REDUCE_SNAP = 128;
-// 4 waves a CTA (37 KB of LDS, 8 CTAs a WGP): a chunk of union items has a few million entries,
-// and with 16-wave CTAs its CTAs all ran at once, so that the slowest one set the time
+// 4 waves a CTA (37 KB of LDS, 8 CTAs a WGP; 148 KB, 2 CTAs, with the TDM rings of bf16 partial
+// rows): a chunk of union items has a few million entries, and with 16-wave CTAs its CTAs all ran
+// at once, so that the slowest one set the time
 constexpr int REDUCE_WAVES = 4, REDUCE_CTA_ITEMS = REDUCE_WAVES * REDUCE_WAVE_ITEMS;
 static_assert(REDUCE_SNAP < REDUCE_WAVE_ITEMS, "REDUCE_SNAP: the boundaries must stay ordered");
 // The last items, up to REDUCE_TAIL_CTAS * REDUCE_TAIL_ITEMS, go to quarter-size CTAs, so that the
@@ -240,45 +241,43 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
         }
     };
     if constexpr (!F32) {
-        // bf16 partial rows: the wave's slice is one stream of 8-row groups, each loaded a group
-        // ahead of its sum whatever rows it holds; a row that ends inside a group is closed there
-        // and the next one opens, so the loads don't wait at a row's start or end.  Lane L reads
-        // chunks L and 32 + L of each row (512 B an instruction) and chunk 64 + L % 8 of rows L / 8
-        // and 4 + L / 8, from a wave-uniform row base plus immediates.  A row's entries are summed
-        // in order, the tail chunks over 4 lanes by group position.
-        constexpr int RB = T::ROW_CHUNKS * 16;   // bytes of a partial row
+        // bf16 partial rows: the wave's slice is one stream of 8-row groups, each summed whatever
+        // rows it holds; a row that ends inside a group is closed there and the next one opens, so
+        // the loads don't wait at a row's start or end.  The TDM loads the groups into the wave's
+        // LDS ring, RING groups ahead (at most RING ops in flight): 8-row tiles of the tensor of
+        // rows [0, ye), so every tile lies in the partial rows, and a tile's rows past the slice
+        // read as 0, not fetched.  From a group's slot lane L reads chunks L and 32 + L of each row
+        // and chunk 64 + L % 8 of rows L / 8 and 4 + L / 8.  A row's entries are summed in order,
+        // the tail chunks over 4 lanes by group position.
+        constexpr int RB = T::ROW_CHUNKS * 16, RING = 3;   // bytes of a partial row; ring slots
         constexpr bool TAIL = T::QK_DIM > 512;
-        const char* src = reinterpret_cast<const char*>(partial);
+        __shared__ __attribute__((aligned(16))) char ring[REDUCE_WAVES * RING * 8 * RB];
+        using window = opus::tdm<bf16_t, opus::seq<T::QK_DIM, 8>,
+                                 opus::tdm_traits::cache<opus::tdm_traits::make_cache_policy(
+                                     opus::tdm_traits::load_temporal_hint::non_temporal,
+                                     opus::tdm_traits::scope::cu)>>;
+        const int ring0 = w * RING * 8 * RB;   // the wave's ring
+        auto win = opus::make_tdm<window>(lds_addr(ring) + unsigned(ring0), partial,
+                                          unsigned(T::QK_DIM), unsigned(ye),
+                                          (unsigned long)T::QK_DIM, 0u, unsigned(ys));
+        auto issue = [&](int slot) {   // the next group into the slot
+            win.async_load(unsigned(slot * 8 * T::QK_DIM));
+            win.move(opus::number<0>{}, 8);
+        };
         const unsigned oa = 16 * L, ot = L / 8 * RB + 16 * (64 + L % 8);
         struct group {
             bf16x8_t va[8], vb[8], vt[2];
         };
-        auto ld = [&](const char* base, unsigned off) {
-            return __builtin_nontemporal_load(reinterpret_cast<const bf16x8_t*>(base + off));
-        };
-        auto load = [&](int e, group& g) {
-            if (e + 8 <= N) {   // a wave-uniform row base plus immediates
-                const char* base = src + (long)e * RB;
-                static_for<8>([&](auto ic) {
-                    constexpr int i = decltype(ic)::value;
-                    g.va[i] = ld(base, i * RB + oa);
-                    g.vb[i] = ld(base, i * RB + 512 + oa);
-                });
-                if constexpr (TAIL) {
-                    g.vt[0] = ld(base, ot);
-                    g.vt[1] = ld(base, 4 * RB + ot);
-                }
-            } else {   // the last entries: rows past N read row N - 1 (never summed)
-                static_for<8>([&](auto ic) {
-                    constexpr int i = decltype(ic)::value;
-                    const char* base = src + (long)min(e + i, N - 1) * RB;
-                    g.va[i] = ld(base, oa);
-                    g.vb[i] = ld(base, 512 + oa);
-                });
-                if constexpr (TAIL) {
-                    g.vt[0] = ld(src + (long)min(e + L / 8, N - 1) * RB, 16 * (64 + L % 8));
-                    g.vt[1] = ld(src + (long)min(e + 4 + L / 8, N - 1) * RB, 16 * (64 + L % 8));
-                }
+        auto load = [&](int slot, group& g) {
+            const OPUS_LDS_ADDR char* gb = (const OPUS_LDS_ADDR char*)ring + ring0 + slot * 8 * RB;
+            static_for<8>([&](auto ic) {
+                constexpr int i = decltype(ic)::value;
+                g.va[i] = lds_load16(gb + i * RB + oa);
+                g.vb[i] = lds_load16(gb + i * RB + 512 + oa);
+            });
+            if constexpr (TAIL) {
+                g.vt[0] = lds_load16(gb + ot);
+                g.vt[1] = lds_load16(gb + 4 * RB + ot);
             }
         };
         float a[8] = {}, b[8] = {}, t[8] = {};
@@ -327,17 +326,26 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
                     }
                 });
             };
-            group g0, g1;
-            int e = ys;
-            if (e < ye) load(e, g0);
-            while (e < ye) {
-                if (e + 8 < ye) load(e + 8, g1);
-                consume(g0, e);
-                e += 8;
-                if (e >= ye) break;
-                if (e + 8 < ye) load(e + 8, g0);
-                consume(g1, e);
-                e += 8;
+            group g;
+            const int nt = ye > ys ? (ye - ys + 7) / 8 : 0;   // the slice's groups
+            static_for<RING>([&](auto jc) {
+                if (decltype(jc)::value < nt) issue(decltype(jc)::value);
+            });
+            for (int k = 0; k < nt; ++k) {
+                // group k is in once only the groups issued after it may be in flight; the TDM
+                // writes LDS out of the compiler's sight, hence the compiler barriers
+                const int ahead = min(nt - 1 - k, RING - 1);
+                if (ahead >= 2) wait_tensor<2>();
+                else if (ahead == 1) wait_tensor<1>();
+                else wait_tensor<0>();
+                asm volatile("" ::: "memory");
+                load(k % RING, g);
+                if (k + RING < nt) {   // refill the slot once its reads are done
+                    wait_lds();
+                    asm volatile("" ::: "memory");
+                    issue(k % RING);
+                }
+                consume(g, ys + 8 * k);
             }
             // the rows ending at ye, and the wave's end row if it began here
             for (; r < R && r <= xe; ++r) {
