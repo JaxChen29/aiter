@@ -11,7 +11,8 @@
 // tiles, 32 rows) goes out by TDM scatter stores (partial_row_stores) to the partial row of each
 // slot (dest: the CSR position, -1 for a masked slot, whose row goes to a trash row past the
 // slots).  Halves rotate through 4 buffers, so a block's stores run under the next block's WMMAs
-// with no wait inside a block.
+// with no wait inside a block.  A block's code is specialized on the wave's half (which key tiles
+// take the RoPE column tile), so a tile's WMMAs and staging have no branches.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 
@@ -174,8 +175,8 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
     // stores.  Block b's async ops are the record copies of block b + 1, its TDM ops the stores of
     // half 0 and half 1.  Half h of block b uses buffer (2 b + h) % NOB, block b - 2's, whose
     // stores are done at the block's top.
-    auto body = [&]<int... A>(int x, std::integer_sequence<int, A...>, int ob0, int ob1, int dest0,
-                              int dest1) {
+    auto body = [&]<int H, int... A>(opus::number<H>, int x, std::integer_sequence<int, A...>,
+                                     int ob0, int ob1, int dest0, int dest1) {
         constexpr int NP = sizeof...(A), AS[] = {A...};
         constexpr int NB = BP + 1;
         b_ops bo[NB];
@@ -190,7 +191,7 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
                 lds_barrier();   // half 0 staged
                 store_half(ob0, dest0);
             }
-            const bool rope = kt / 2 == half;
+            constexpr bool rope = kt / 2 == H;   // the wave's half H takes the RoPE tile
             fp32x8_t c[NQW] = {};
             static_for<NP>([&](auto sc) {
                 constexpr int s = decltype(sc)::value, n = kt * NP + s, a = 2 * AS[s];
@@ -199,7 +200,8 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
                 const b_ops& cur = bo[n % NB];
                 static_for<2 * NQW>([&](auto ic) {
                     constexpr int hg = decltype(ic)::value / NQW, j = decltype(ic)::value % NQW;
-                    if (j < NL || rope) c[j] = wmma(q_frag[a + hg][j], cur.ds[hg], c[j]);
+                    if constexpr (j < NL || rope)
+                        c[j] = wmma(q_frag[a + hg][j], cur.ds[hg], c[j]);
                 });
                 static_for<2 * NL>([&](auto ic) {
                     constexpr int hg = decltype(ic)::value / NL, j = decltype(ic)::value % NL;
@@ -210,9 +212,9 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
             OPUS_LDS_ADDR char* orow = s_out + (kt < 2 ? ob0 : ob1) + (16 * (kt % 2) + lm) * OP;
             static_for<NQW>([&](auto jc) {
                 constexpr int j = decltype(jc)::value;
-                if (j == NL && !rope) return;
-                *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * (col(j) + 8 * g)) =
-                    to_bf16x8(c[j]);
+                if constexpr (j < NL || rope)
+                    *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * (col(j) + 8 * g)) =
+                        to_bf16x8(c[j]);
             });
         });
         wait_lds();
@@ -236,9 +238,13 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
             dn0 = dest_tok[64 * (b + 1) + lane];
             dn1 = dest_tok[64 * (b + 1) + 32 + lane];
         }
-        if (pm == 1) body(x, std::integer_sequence<int, 0>{}, ob0, ob1, dest0, dest1);
-        else if (pm == 2) body(x, std::integer_sequence<int, 1>{}, ob0, ob1, dest0, dest1);
-        else body(x, std::integer_sequence<int, 0, 1>{}, ob0, ob1, dest0, dest1);
+        auto lists = [&](auto h) {
+            if (pm == 1) body(h, x, std::integer_sequence<int, 0>{}, ob0, ob1, dest0, dest1);
+            else if (pm == 2) body(h, x, std::integer_sequence<int, 1>{}, ob0, ob1, dest0, dest1);
+            else body(h, x, std::integer_sequence<int, 0, 1>{}, ob0, ob1, dest0, dest1);
+        };
+        if (half) lists(opus::number<1>{});
+        else lists(opus::number<0>{});
     }
     wait_tensor<0>();   // the last row stores read LDS
 }

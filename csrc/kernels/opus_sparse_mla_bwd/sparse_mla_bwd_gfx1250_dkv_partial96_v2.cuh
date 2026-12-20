@@ -7,7 +7,8 @@
 // blocks 0 .. a_blk - 1 and list 1 over blocks b0 .. b0 + b_blk - 1 (meta: a_blk, 0, b0, b_blk).
 // Only the present lists' used head quarters are copied, into compact LDS slots (an absent list's
 // quarter of a MIX group reads zeros); the WMMAs run in 3 + 2 column tiles, and the bf16 output
-// halves rotate through 4 buffers and go out by TDM scatter stores, as there.
+// halves rotate through 4 buffers and go out by TDM scatter stores, as there; a block's code is
+// specialized on the wave's half, as there.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_dkv_partial.cuh"
 
@@ -193,9 +194,11 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
         });
     };
     constexpr int GN = 3;
-    auto compute_tile = [&](int kt, int ob, const b_ops& bo, auto ua, auto ub) {
+    // key tile kt into output half ob; the wave's half H takes key tiles 2 H, 2 H + 1's RoPE tile
+    auto compute_tile = [&]<int kt, int H>(opus::number<kt>, opus::number<H>, int ob,
+                                           const b_ops& bo, auto ua, auto ub) {
         constexpr bool UA = decltype(ua)::value, UB = decltype(ub)::value;
-        const bool rope = kt / 2 == half;
+        constexpr bool rope = kt / 2 == H;
         OPUS_LDS_ADDR char* orow = s_out + ob + (16 * (kt % 2) + lm) * OP;
         static_for<(NQW + GN - 1) / GN>([&](auto pc) {
             constexpr int n0 = GN * decltype(pc)::value, NN = n0 + GN < NQW ? GN : NQW - n0;
@@ -203,7 +206,8 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
             static_for<NG * NN>([&](auto ic) {
                 constexpr int gr = decltype(ic)::value / NN, j = decltype(ic)::value % NN;
                 if constexpr (GP::used(gr, UA, UB))
-                    if (n0 + j < NL || rope) c[j] = wmma(q_frag[gr][n0 + j], bo.ds[gr], c[j]);
+                    if constexpr (n0 + j < NL || rope)
+                        c[j] = wmma(q_frag[gr][n0 + j], bo.ds[gr], c[j]);
             });
             static_for<NG * NN>([&](auto ic) {
                 constexpr int gr = decltype(ic)::value / NN, j = decltype(ic)::value % NN;
@@ -212,9 +216,9 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
             });
             static_for<NN>([&](auto jc) {
                 constexpr int j = decltype(jc)::value;
-                if (n0 + j == NL && !rope) return;
-                *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * (col(n0 + j) + 8 * g)) =
-                    to_bf16x8(c[j]);
+                if constexpr (n0 + j < NL || rope)
+                    *reinterpret_cast<OPUS_LDS_ADDR bf16x8_t*>(orow + 2 * (col(n0 + j) + 8 * g)) =
+                        to_bf16x8(c[j]);
             });
         });
     };
@@ -238,31 +242,35 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
             dn0 = dest_tok[64 * (b + 1) + lane];
             dn1 = dest_tok[64 * (b + 1) + 32 + lane];
         }
-        auto body = [&](auto ua, auto ub) {
+        auto body = [&](auto h, auto ua, auto ub) {
             b_ops bo[2];
             static_for<2>(
                 [&](auto c) { load_b(x, decltype(c)::value, bo[decltype(c)::value], ua, ub); });
-            auto tile = [&](int kt, int ob) {
-                b_ops& cur = bo[kt % 2];
-                compute_tile(kt, ob, cur, ua, ub);
-                if (kt + 2 < 4) load_b(x, kt + 2, cur, ua, ub);
+            auto tile = [&]<int KT>(opus::number<KT> kc, int ob) {
+                b_ops& cur = bo[KT % 2];
+                compute_tile(kc, h, ob, cur, ua, ub);
+                if constexpr (KT + 2 < 4) load_b(x, KT + 2, cur, ua, ub);
             };
-            tile(0, ob0);
-            tile(1, ob0);
+            tile(opus::number<0>{}, ob0);
+            tile(opus::number<1>{}, ob0);
             wait_lds();
             lds_barrier();
             store_half(ob0, dest0);
-            tile(2, ob1);
-            tile(3, ob1);
+            tile(opus::number<2>{}, ob1);
+            tile(opus::number<3>{}, ob1);
             wait_lds();
             lds_barrier();
             store_half(ob1, dest1);
         };
         using yes = std::true_type;
         using no = std::false_type;
-        if (!has_b(b)) body(yes{}, no{});
-        else if (!has_a(b)) body(no{}, yes{});
-        else body(yes{}, yes{});
+        auto lists = [&](auto h) {
+            if (!has_b(b)) body(h, yes{}, no{});
+            else if (!has_a(b)) body(h, no{}, yes{});
+            else body(h, yes{}, yes{});
+        };
+        if (half) lists(opus::number<1>{});
+        else lists(opus::number<0>{});
     }
     wait_tensor<0>();   // the last row stores read LDS
 }
