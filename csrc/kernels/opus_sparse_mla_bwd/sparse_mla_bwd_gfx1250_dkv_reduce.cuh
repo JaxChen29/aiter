@@ -261,7 +261,7 @@ __global__ __launch_bounds__(WAVE* REDUCE_WAVES) void dkv_reduce_kernel(
                                           unsigned(T::QK_DIM), unsigned(ye),
                                           (unsigned long)T::QK_DIM, 0u, unsigned(ys));
         auto issue = [&](int slot) {   // the next group into the slot
-            win.async_load(unsigned(slot * 8 * T::QK_DIM));
+            tdm_issue<window, false>(win.make_descriptor(unsigned(slot * 8 * T::QK_DIM)));
             win.move(opus::number<0>{}, 8);
         };
         const unsigned oa = 16 * L, ot = L / 8 * RB + 16 * (64 + L % 8);

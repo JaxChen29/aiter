@@ -102,6 +102,28 @@ __device__ __forceinline__ void wait_tensor() {
     opus::s_wait_tensorcnt<N>();
 #endif
 }
+// R101: a TDM op's first follower is a plain SALU.  tdm_issue<W, STORE>(d) issues the op and that
+// SALU in one asm, so nothing comes between them.  The windows here are NT, scope CU (TH_*_NT).  No
+// memory clobber: the LDS a TDM op reads or writes is ordered by the kernels' barriers and explicit
+// waits (wait_tensor), which the compiler doesn't insert for these ops.
+template<class Window, bool STORE>
+__device__ __forceinline__ void tdm_issue(const typename Window::descriptor& d) {
+    static_assert(Window::traits::cache_pol == 1, "tdm_issue spells th:TH_*_NT, scope CU");
+    static_assert(Window::needs_groups23 == STORE, "the stores gather, the loads are tiles");
+#if defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (STORE)
+        asm volatile("tensor_store_from_lds %0, %1, %2, %3 th:TH_STORE_NT\n\ts_mov_b32 null, 0"
+                     :
+                     : "s"(d.group0), "s"(d.group1), "s"(d.groups23.group2),
+                       "s"(d.groups23.group3));
+    else
+        asm volatile("tensor_load_to_lds %0, %1 th:TH_LOAD_NT\n\ts_mov_b32 null, 0"
+                     :
+                     : "s"(d.group0), "s"(d.group1));
+#else
+    (void)d;
+#endif
+}
 // s_wait_asynccnt STEP * min(k, MAXK) for a uniform k >= 0
 template<int STEP, int MAXK>
 __device__ __forceinline__ void wait_async_groups(int k) {

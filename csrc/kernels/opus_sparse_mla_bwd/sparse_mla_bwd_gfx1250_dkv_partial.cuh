@@ -67,7 +67,7 @@ struct partial_row_stores {
         d.set_tile_dim1(8);
         d.groups23.group2 = opus::impl::tdm_sgpr4{int(ix[0]), int(ix[1]), int(ix[2]), int(ix[3])};
         d.groups23.group3 = opus::impl::tdm_sgpr4{int(ix[4]), int(ix[5]), int(ix[6]), int(ix[7])};
-        window::async_store(d);
+        tdm_issue<window, true>(d);
     }
 };
 

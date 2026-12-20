@@ -78,11 +78,12 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
             if (pm >> t & 1) {
                 const int s = t && (pm & 1), k = wave & 1;
                 if (wave >> 1 == 2 + s)
-                    opus::make_tdm<rec_window>(rec_lds + x * 2 * RT + s * 8192 + k * RT,
-                                               (k ? kargs.ptr_p : kargs.ptr_ds) + ub, 64u,
-                                               unsigned(2 * topk_tok), 64ul, 0u,
-                                               unsigned(t * topk_tok + 64 * rc[t]))
-                        .async_load();
+                    tdm_issue<rec_window, false>(
+                        opus::make_tdm<rec_window>(rec_lds + x * 2 * RT + s * 8192 + k * RT,
+                                                   (k ? kargs.ptr_p : kargs.ptr_ds) + ub, 64u,
+                                                   unsigned(2 * topk_tok), 64ul, 0u,
+                                                   unsigned(t * topk_tok + 64 * rc[t]))
+                            .make_descriptor());
                 ++rc[t];
             }
         });
