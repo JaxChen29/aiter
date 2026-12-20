@@ -5,11 +5,11 @@
 // pair's union is ordered by membership (list 0's own rows, the shared ones, list 1's own; packed),
 // so list 0 holds union blocks 0 .. a_blk - 1 and list 1 blocks b0 .. b0 + b_blk - 1 (meta: a_blk,
 // 0, b0, b_blk), and a list's record block r is its r-th union block.  One 8-wave CTA a pair.  Only
-// the present lists' records (kernel 1's C layout) are copied, into compact LDS slots; each key
-// tile runs one pass per present list (its 2 head groups into all 5 column tiles' fp32
-// accumulators, the B fragments two passes ahead).  A tile's C' goes to LDS as bf16; a half (2 key
-// tiles, 32 rows) goes out by TDM scatter stores (partial_row_stores) to the partial row of each
-// slot (dest: the CSR position, -1 for a masked slot, whose row goes to a trash row past the
+// the present lists' records (kernel 1's C layout) are copied, by TDM tile loads, into compact LDS
+// slots; each key tile runs one pass per present list (its 2 head groups into all 5 column tiles'
+// fp32 accumulators, the B fragments two passes ahead).  A tile's C' goes to LDS as bf16; a half
+// (2 key tiles, 32 rows) goes out by TDM scatter stores (partial_row_stores) to the partial row of
+// each slot (dest: the CSR position, -1 for a masked slot, whose row goes to a trash row past the
 // slots).  Halves rotate through 4 buffers, so a block's stores run under the next block's WMMAs
 // with no wait inside a block.  A block's code is specialized on the wave's half (which key tiles
 // take the RoPE column tile), so a tile's WMMAs and staging have no branches.
@@ -61,24 +61,28 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
     auto mask = [&](int b) { return int(b < mt.x) | int(b >= mt.z && b - mt.z < mt.w) << 1; };
 
     // ---- records: block b's present lists into slots 0, 1 in list order (list t's next record
-    // block rc[t]); 4 async copies a thread a list ----
-    const long tb = (long)topk_tok * 128;
-    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds) + 2 * qt * tb;
-    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p) + 2 * qt * tb;
+    // block rc[t]) by TDM tile loads.  A list's record block of one tensor is 64 rows of 64 heads
+    // (8 KB, kernel 1's layout copied unchanged) at row t topk_tok + 64 rc[t] of the unit's
+    // 2 topk_tok rows (rc[t] < topk_tok / 64: the tile lies in the tensor).  Wave 4 + 2 s + k loads
+    // slot s's tensor k (dS, P); waves 4-7 store no rows: one TDM op in flight a wave at most ----
+    using rec_window = opus::tdm<bf16_t, opus::seq<64, 64>,
+                                 opus::tdm_traits::cache<opus::tdm_traits::make_cache_policy(
+                                     opus::tdm_traits::load_temporal_hint::non_temporal,
+                                     opus::tdm_traits::scope::cu)>>;
+    const long ub = (long)2 * qt * topk_tok * 64;   // the unit's records, elements
     const unsigned rec_lds = lds_addr(rec_smem);
     int rc[2] = {};
     auto copy_block = [&](int x, int pm) {
         static_for<2>([&](auto tc) {
             constexpr int t = decltype(tc)::value;
             if (pm >> t & 1) {
-                const int s = t && (pm & 1);
-                const long go = t * tb + (long)rc[t] * 8192;
-                static_for<2>([&](auto kc) {
-                    const int c = (tid + 256 * decltype(kc)::value) * 16;
-                    const unsigned l = rec_lds + x * 2 * RT + s * 8192 + c;
-                    async_copy16<0, 1>(g_rds + go + c, l);
-                    async_copy16<0, 1>(g_rp + go + c, l + RT);
-                });
+                const int s = t && (pm & 1), k = wave & 1;
+                if (wave >> 1 == 2 + s)
+                    opus::make_tdm<rec_window>(rec_lds + x * 2 * RT + s * 8192 + k * RT,
+                                               (k ? kargs.ptr_p : kargs.ptr_ds) + ub, 64u,
+                                               unsigned(2 * topk_tok), 64ul, 0u,
+                                               unsigned(t * topk_tok + 64 * rc[t]))
+                        .async_load();
                 ++rc[t];
             }
         });
@@ -172,9 +176,9 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
     auto store_half = [&](int ob, int dest) { rows_out.store(ob, dest, wave); };
     // A block whose passes are lists A... (pass s: slot s's records): tiles 0, 1 into half 0
     // (buffer ob0), barrier, half 0's stores, tiles 2, 3 into half 1 (ob1), barrier, half 1's
-    // stores.  Block b's async ops are the record copies of block b + 1, its TDM ops the stores of
-    // half 0 and half 1.  Half h of block b uses buffer (2 b + h) % NOB, block b - 2's, whose
-    // stores are done at the block's top.
+    // stores.  Block b's TDM ops are the record loads of block b + 1 (waves 4-7) and the stores of
+    // half 0 and half 1 (waves 0-3).  Half h of block b uses buffer (2 b + h) % NOB, block b - 2's,
+    // whose stores are done at the block's top.
     auto body = [&]<int H, int... A>(opus::number<H>, int x, std::integer_sequence<int, A...>,
                                      int ob0, int ob1, int dest0, int dest1) {
         constexpr int NP = sizeof...(A), AS[] = {A...};
@@ -228,8 +232,10 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp_kernel(
         const bool next = b + 1 < nblk;
         const int pmn = next ? mask(b + 1) : 0;
         const int ob0 = 2 * b % NOB * OUT, ob1 = (2 * b + 1) % NOB * OUT;
-        wait_async<0>();    // block b's records
-        wait_tensor<2>();   // block b - 2's row stores: its output halves are this block's
+        // waves 0-3: block b - 2's row stores (its output halves are this block's); 4-7: block b's
+        // records
+        if (wave < 4) wait_tensor<2>();
+        else wait_tensor<0>();
         wait_lds();
         lds_barrier();   // block b's records visible; the next record and half-0 buffers free
         const int dest0 = dn0, dest1 = dn1;
