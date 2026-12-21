@@ -441,8 +441,18 @@ def _make_ops(module):
         "dsink_ws_bytes": dsink_ws_bytes,
         "dsink": dsink,
     }
-    # the eager body: the launches take ints only, so skip the torch custom-op dispatch of each call
-    return SimpleNamespace(**{k: getattr(f, "_eager_body", f) for k, f in fns.items()})
+    # the eager body: the launches take ints only, so skip the torch custom-op dispatch of each call;
+    # the size queries are pure, so each runs once a size
+    sizes = (
+        "record_heads",
+        "csr_ws_bytes",
+        "csr_temp_bytes",
+        "dkv_reduce_ws_rows",
+        "dsink_ws_bytes",
+    )
+    ops = {k: getattr(f, "_eager_body", f) for k, f in fns.items()}
+    ops.update({k: functools.lru_cache(maxsize=1024)(ops[k]) for k in sizes})
+    return SimpleNamespace(**ops)
 
 
 _raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None) or (
@@ -484,14 +494,18 @@ def _n_wg(device):
     return torch.cuda.get_device_properties(device).multi_processor_count // 8 * 8
 
 
+@functools.cache
+def _co_path(co):
+    return os.path.join(AITER_ASM_DIR, "gfx1250", "sparse_mla_bwd", co + ".co")
+
+
 def _asm_launch(ops, co, symbol, fmt, args, grid, stream):
     """Kernel ``symbol`` of hsa/gfx1250/sparse_mla_bwd/<co>.co on grid workgroups of 128
     threads, its kernel arguments ``struct.pack(fmt, *args)``."""
     kernarg = struct.pack(fmt, *args)
     buf = ctypes.create_string_buffer(kernarg, len(kernarg))
-    path = os.path.join(AITER_ASM_DIR, "gfx1250", "sparse_mla_bwd", co + ".co")
     return ops.asm_launch(
-        path, symbol, ctypes.addressof(buf), len(kernarg), grid, stream
+        _co_path(co), symbol, ctypes.addressof(buf), len(kernarg), grid, stream
     )
 
 
@@ -733,6 +747,12 @@ def _ws_bytes(ops, num_kv, tc, topk, rec, chunks):
     return records + (2 * d + 4) * n + 2 * d * PARTIAL_EXTRA_ROWS + reduce + csr + acc
 
 
+@functools.lru_cache(maxsize=64)
+def _ws(num_kv):
+    """_ws_bytes at num_kv rows, one function a pool (a key of the cached planners)."""
+    return functools.partial(_ws_bytes, _ops(), num_kv)
+
+
 def _alloc(
     ops,
     T,
@@ -751,19 +771,15 @@ def _alloc(
     """The per-call workspace: P / dS records (two chunks' with more than one: dq of a chunk writes
     while dkv_partial of the one before reads; a chunk's are ``rec``, by default [tc,
     record_heads(H), topk]), partial rows, csr and dkv_reduce buffers of one chunk of at most
-    ``tc`` tokens (CSR tokens of ``topk`` entries; ``passes`` chunks in all)."""
+    ``tc`` tokens (CSR tokens of ``topk`` entries; ``passes`` chunks in all). Returns dq's
+    buffers and a function that adds the dkv stages' to them, which _run calls once the first dq
+    is queued, so that its launch doesn't wait for them."""
     rec = rec or (tc, ops.record_heads(H), topk)
     nrec = min(passes, 2)
     buf = {
         "dq": torch.empty((T, H, d_qk), dtype=torch.bfloat16, device=device),
         "p": torch.empty((nrec, *rec), dtype=torch.bfloat16, device=device),
         "ds": torch.empty((nrec, *rec), dtype=torch.bfloat16, device=device),
-        "partial": torch.empty(
-            (tc * topk + PARTIAL_EXTRA_ROWS, d_qk),
-            dtype=torch.float32 if fp32_partial else torch.bfloat16,
-            device=device,
-        ),
-        "trash": torch.empty((64 * 32, 576), dtype=torch.float32, device=device),
         "delta": (
             torch.empty((T, H), dtype=torch.float32, device=device) if sink else None
         ),
@@ -772,31 +788,40 @@ def _alloc(
             if sink
             else None
         ),
-        "dkv_acc": (
+    }
+
+    def dkv():
+        buf["partial"] = torch.empty(
+            (tc * topk + PARTIAL_EXTRA_ROWS, d_qk),
+            dtype=torch.float32 if fp32_partial else torch.bfloat16,
+            device=device,
+        )
+        buf["trash"] = torch.empty((64 * 32, 576), dtype=torch.float32, device=device)
+        buf["dkv_acc"] = (
             torch.empty((num_kv, d_qk), dtype=torch.float32, device=device)
             if dkv_out is None and passes > 1
             else None
-        ),
-        "csr_dest": torch.empty(tc * topk, dtype=torch.int32, device=device),
-        "csr_row_ptr": torch.empty(num_kv + 1, dtype=torch.int32, device=device),
-        "reduce_ws": torch.empty(
+        )
+        buf["csr_dest"] = torch.empty(tc * topk, dtype=torch.int32, device=device)
+        buf["csr_row_ptr"] = torch.empty(num_kv + 1, dtype=torch.int32, device=device)
+        buf["reduce_ws"] = torch.empty(
             (ops.dkv_reduce_ws_rows(tc * topk, num_kv, d_qk), d_qk),
             dtype=torch.float32,
             device=device,
-        ),
-    }
-    if num_kv <= CSR_KV_MAX and tc <= CSR_TOKENS_MAX:
-        buf["csr_ws"] = torch.empty(
-            ops.csr_ws_bytes(num_kv), dtype=torch.uint8, device=device
         )
-    else:
-        n = tc * topk
-        buf["csr_keys"] = torch.empty(n, dtype=torch.int32, device=device)
-        buf["csr_inv"] = torch.empty(n, dtype=torch.int32, device=device)
-        buf["csr_temp"] = torch.empty(
-            ops.csr_temp_bytes(n, num_kv), dtype=torch.uint8, device=device
-        )
-    return buf
+        if num_kv <= CSR_KV_MAX and tc <= CSR_TOKENS_MAX:
+            buf["csr_ws"] = torch.empty(
+                ops.csr_ws_bytes(num_kv), dtype=torch.uint8, device=device
+            )
+        else:
+            n = tc * topk
+            buf["csr_keys"] = torch.empty(n, dtype=torch.int32, device=device)
+            buf["csr_inv"] = torch.empty(n, dtype=torch.int32, device=device)
+            buf["csr_temp"] = torch.empty(
+                ops.csr_temp_bytes(n, num_kv), dtype=torch.uint8, device=device
+            )
+
+    return buf, dkv
 
 
 def _union_plan(H, topk, num_kv, g=None):
@@ -912,6 +937,7 @@ def _union_items(
     return *run, uidx, (umask, ulen, H, seg)
 
 
+@functools.lru_cache(maxsize=256)
 def _pairs(n, L, num_chunks, grid=1, ws=None):
     """The asm kernel 1's n lists of at most L entries as pairs 2p, 2p + 1, whose unions in the
     group layout (U entries a pair, seg CSR segments of at most TOPK_MAX) the CSR and
@@ -940,9 +966,10 @@ def _pairs(n, L, num_chunks, grid=1, ws=None):
         b = _fewest(-(-n // cap), n // 2, bounds, fits)
     if max(y - x for x, y in itertools.pairwise(b)) > most:
         return None
-    return U, seg, b
+    return U, seg, tuple(b)
 
 
+@functools.lru_cache(maxsize=256)
 def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1, ws=None):
     """H 64 / 32: kernel 1's lists of g = 64 / H tokens as pairs (_pairs) from the tokens' top-k
     (pair_prepass, L = g topk). Returns ((g, L, U), seg, bounds), or None: other H, tokens that
@@ -953,6 +980,27 @@ def _pair_plan(T, H, topk, num_kv, num_chunks, grid=1, ws=None):
     # topk: a multiple of TOPK_ALIGN
     pairs = _pairs(T // g, g * topk, num_chunks, grid, ws)
     return pairs and ((g, g * topk, pairs[0]), *pairs[1:])
+
+
+@functools.lru_cache(maxsize=256)
+def _item_bounds(T, H, topk, seg, num_chunks, k1, grid, hr, ws):
+    """Chunk bounds of the run's T tokens or items (H q rows each, their CSR seg tokens of topk
+    entries): num_chunks chunks; with the asm kernel 1 (k1) _aligned to its grid, by default the
+    fewest within its 32-bit q row offsets, the CSR tokens and WORKSPACE_MAX (ws, records of hr
+    record heads, else record_heads(H))."""
+    cap = min((2**32 - 1) // (H * 1152), CSR_TOKENS_MAX // seg)
+
+    def chunks(k):
+        b = _chunk_bounds(T, topk, k, seg)
+        return _aligned(b, grid, cap) if k1 else b
+
+    def fits(t, k):  # t items: their records and entries
+        rec = (t, hr or _ops().record_heads(H), topk)
+        return t <= cap and ws(t, topk, rec, k) <= WORKSPACE_MAX
+
+    if k1 and num_chunks is None:
+        return tuple(_fewest(-(-T // cap), T, chunks, fits))
+    return tuple(chunks(num_chunks))
 
 
 def _odo(ops, o, do, delta, rows):
@@ -1054,6 +1102,7 @@ def _run(
     idx,
     scale,
     buf,
+    alloc,
     bounds,
     dkv_out,
     dkv_bf16,
@@ -1066,7 +1115,8 @@ def _run(
     """dq -> csr -> dkv_partial -> dkv_reduce per chunk [bounds[i], bounds[i + 1]). dKV goes to
     dkv_out (added, fp32, rows at its row stride) or to dkv_bf16 (via dkv_acc). The tensors come
     from _layouts, or with items = (umask, ulen, H, seg) from _union_items: the tokens are union
-    items, and the CSR and dkv_partial take an item's list as seg tokens.
+    items, and the CSR and dkv_partial take an item's list as seg tokens. buf, alloc: _alloc's
+    (alloc runs once the first dq is queued).
 
     With more than one chunk dq runs on the caller's stream and the other stages on a second one,
     which the caller's stream joins at the end: dq of chunk i + 1 runs beside the dkv stages of
@@ -1088,11 +1138,8 @@ def _run(
     seg, per = v2[1:3] if v2 else (items[3] if items else 1, 1)
     main = torch.cuda.current_stream(q.device)
     side = _side_stream(q.device) if len(bounds) > 2 else main
-    fp32_partial = int(buf["partial"].dtype == torch.float32)
     q_st, q_sh, _ = _strides(q)
-    o_st, o_sh, _ = _strides(o)
     do_st, do_sh, _ = _strides(do)
-    lse_st, lse_sh = _strides(lse)
 
     def launch(stage, s, op, *args):
         if timers is None:
@@ -1106,43 +1153,18 @@ def _run(
         timers.setdefault(stage, []).append((e0, e1))
 
     delta = buf["delta"]
-    side.wait_stream(main)
+    if side is not main:
+        side.wait_stream(main)
     freed = [None, None]  # dkv_partial done with the records of buffer i % 2
     for i, (c0, c1) in enumerate(itertools.pairwise(bounds)):
         n = c1 - c0
         # the chunk's q rows that hold tokens
         qrows = min(c1 * H, token_rows or c1 * H) - c0 * H
-        qc, oc, doc, lc = q[c0:c1], o[c0:c1], do[c0:c1], lse[c0:c1]
+        qc, doc, lc = q[c0:c1], do[c0:c1], lse[c0:c1]
         ic, nc = idx[c0 // per : c1 // per], n // per
         p, ds = buf["p"][i % 2], buf["ds"][i % 2]
         if freed[i % 2] is not None:
             main.wait_event(freed[i % 2])
-        dq_args = (
-            qc.data_ptr(),
-            kv2.data_ptr(),
-            doc.data_ptr(),
-            oc.data_ptr(),
-            lc.data_ptr(),
-            ic.data_ptr(),
-            buf["dq"][c0:c1].data_ptr(),
-            p.data_ptr(),
-            ds.data_ptr(),
-            0 if delta is None else delta[c0:c1].data_ptr(),
-            n,
-            H,
-            topk,
-            num_kv,
-            d_qk,
-            scale,
-            q_st,
-            q_sh,
-            do_st,
-            do_sh,
-            o_st,
-            o_sh,
-            lse_st,
-            lse_sh,
-        )
         if k1:
             co, rows, lens, kdelta, meta = k1
             grid = min(n, _n_wg(q.device))
@@ -1164,19 +1186,51 @@ def _run(
                 k1_args,
                 grid,
             )
-        elif items:
-            umask, ulen, tok_heads, _ = items
-            launch(
-                "dq",
-                main,
-                ops.dq_union,
-                *dq_args,
-                umask[c0:c1].data_ptr(),
-                ulen[c0:c1].data_ptr(),
-                tok_heads,
-            )
         else:
-            launch("dq", main, ops.dq, *dq_args)
+            o_st, o_sh, _ = _strides(o)
+            lse_st, lse_sh = _strides(lse)
+            dq_args = (
+                qc.data_ptr(),
+                kv2.data_ptr(),
+                doc.data_ptr(),
+                o[c0:c1].data_ptr(),
+                lc.data_ptr(),
+                ic.data_ptr(),
+                buf["dq"][c0:c1].data_ptr(),
+                p.data_ptr(),
+                ds.data_ptr(),
+                0 if delta is None else delta[c0:c1].data_ptr(),
+                n,
+                H,
+                topk,
+                num_kv,
+                d_qk,
+                scale,
+                q_st,
+                q_sh,
+                do_st,
+                do_sh,
+                o_st,
+                o_sh,
+                lse_st,
+                lse_sh,
+            )
+            if items:
+                umask, ulen, tok_heads, _ = items
+                launch(
+                    "dq",
+                    main,
+                    ops.dq_union,
+                    *dq_args,
+                    umask[c0:c1].data_ptr(),
+                    ulen[c0:c1].data_ptr(),
+                    tok_heads,
+                )
+            else:
+                launch("dq", main, ops.dq, *dq_args)
+        if i == 0:
+            alloc()
+            fp32_partial = int(buf["partial"].dtype == torch.float32)
         if "csr_ws" in buf:
             launch(
                 "csr",
@@ -1205,7 +1259,8 @@ def _run(
                 buf["csr_temp"].numel(),
                 buf["csr_dest"].data_ptr(),
             )
-        side.wait_stream(main)  # this chunk's records
+        if side is not main:
+            side.wait_stream(main)  # this chunk's records
         partial_args = (
             qc.data_ptr(),
             doc.data_ptr(),
@@ -1264,7 +1319,8 @@ def _run(
             nc * topk,
             d_qk if dst is None or num_kv == 1 else dst.stride(0),
         )
-    main.wait_stream(side)
+    if side is not main:
+        main.wait_stream(side)
 
 
 def _sparse_mla_bwd_impl(
@@ -1325,7 +1381,7 @@ def _sparse_mla_bwd_impl(
     # (H 96 / 48 / 24)
     v2_on = os.environ.get("AITER_OPUS_V2") != "0"
     grid = _n_wg(q.device) if k1 else 1  # the asm kernel 1's persistent workgroups
-    ws = functools.partial(_ws_bytes, ops, num_kv)  # its workspace for a chunking
+    ws = _ws(num_kv)  # its workspace for a chunking
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks, grid, ws)
     delta = None  # kernel 1's on union items, made beside their lists' sync
     bnd = None  # the M96 kernel 1's union items with v2: lists in the group layout
@@ -1387,23 +1443,9 @@ def _sparse_mla_bwd_impl(
         # the M96 kernel 1's records: two lists of 64 heads
         hr = 128 if k1 and Hr == 96 else None
         # the asm kernel 1 addresses a chunk's q / dq rows with 32-bit offsets (an item's records
-        # from a 64-bit base); by default the fewest chunks within them, the CSR tokens and
-        # WORKSPACE_MAX
+        # from a 64-bit base)
         most = (2**32 - 1) // (Hr * 1152)
-        cap = min(most, CSR_TOKENS_MAX // seg)
-
-        def chunks(k):
-            b = _chunk_bounds(Tr, topk, k, seg)
-            return _aligned(b, grid, cap) if k1 else b
-
-        def fits(t, k):  # t items: their records and entries
-            rec = (t, hr or ops.record_heads(Hr), topk)
-            return t <= cap and ws(t, topk, rec, k) <= WORKSPACE_MAX
-
-        if k1 and num_chunks is None:
-            bounds = _fewest(-(-Tr // cap), Tr, chunks, fits)
-        else:
-            bounds = chunks(num_chunks)
+        bounds = _item_bounds(Tr, Hr, topk, seg, num_chunks, bool(k1), grid, hr, ws)
         tc = max(b - a for a, b in itertools.pairwise(bounds))
         if k1 and tc <= most:
             vm = bool(hr and v2_on)
@@ -1420,7 +1462,7 @@ def _sparse_mla_bwd_impl(
         if k1 and hr and v2_on:  # grp96 (MIX on union items)
             mix = items is not None
             v2 = (k1_in[4], items[3] if mix else 1, 1, 96, 48 if mix else 64, 1 + mix)
-    buf = _alloc(
+    buf, alloc = _alloc(
         ops,
         Tr,
         Hr,
@@ -1453,6 +1495,7 @@ def _sparse_mla_bwd_impl(
         ridx,
         float(softmax_scale),
         buf,
+        alloc,
         bounds,
         dkv_out2,
         None if dkv_bf16 is None else dkv_bf16.view(num_kv, d_qk),
