@@ -48,13 +48,15 @@ int sparse_mla_bwd_dq(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t ls
 // its list the union of their top-k lists.  union: the lists of num_items items (indices
 // [num_tokens, topk]: the last item may hold fewer tokens) into uidx (int32, -1 past the length)
 // and umask (the item's tokens per entry, bit i: token i) [num_items, lp], lengths into ulen
-// [num_items]; num_kv <= 81600, lp a multiple of 64 >= g * topk, g * topk <= 16384.  dq_union: dq
-// of num_tokens items as tokens of num_heads = g * tok_heads <= 128 heads over the lists (topk =
-// lp <= 16384); tok_heads 0 is dq.  dkv_partial_seg: dkv_partial whose token t takes the Q / dO
-// rows of t / seg.
+// [num_items]; num_kv <= 81600, lp a multiple of 64 >= g * topk, g * topk <= 16384; half > 0
+// (g <= 4): the lists in the group layout of two lists, tokens [0, half) and [half, g), with bnd
+// [num_items] int2 = (list b's first entry, list a's end) (sparse_mla_bwd_gfx1250_union.cuh).
+// dq_union: dq of num_tokens items as tokens of num_heads = g * tok_heads <= 128 heads over the
+// lists (topk = lp <= 16384); tok_heads 0 is dq.  dkv_partial_seg: dkv_partial whose token t takes
+// the Q / dO rows of t / seg.
 int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_tokens,
-                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen,
-                         int64_t stream);
+                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen, int half,
+                         int64_t bnd, int64_t stream);
 int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int64_t lse,
                             int64_t indices, int64_t dq, int64_t p, int64_t ds, int64_t delta,
                             int num_tokens, int num_heads, int topk, int num_kv, int qk_dim,
@@ -85,11 +87,11 @@ int sparse_mla_bwd_asm_launch(const char* co, const char* symbol, int64_t kernar
 // umask [n, width] uint8 at the same stride and their lens): rows [n, width] (a row outside [0,
 // num_kv) becomes the list's first row, or 0, with no bits), unless 0 out [n, width] (the lists),
 // meta [n] int4 (the M96 kernel 1's tiles) and, unless 0, vmeta [n] int4 (dkv_partial_v2's on the
-// M96 items); umask 0: tokens, lens [n] = width written. width and ld multiples of 4; idx, rows,
-// out, meta and vmeta 16-byte aligned.
+// M96 items; with bnd, union's of half > 0, their group layout's); umask 0: tokens, lens [n] =
+// width written. width and ld multiples of 4; idx, rows, out, meta and vmeta 16-byte aligned.
 int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int ld, int num_kv,
                             int64_t rows, int64_t out, int64_t lens, int64_t meta, int64_t vmeta,
-                            int64_t stream);
+                            int64_t bnd, int64_t stream);
 // gfx1250 (gfx950 returns SPARSE_MLA_BWD_ERR_ARGS), with AITER_OPUS_V2=1: dkv_partial_v2 is the
 // dkv_partial of pairs of the asm kernel 1's lists over their unions in the group layout (meta
 // (a_blk, 0, b0, b_blk) a pair; sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh; mode 1 / 2: the M96

@@ -194,8 +194,9 @@ hipFunction_t asm_kernel(const char* co, const char* symbol) {
 // umask's, 1 for a token), else the list's first row (0 if that one is unused), and with out the
 // list itself at out [n, len]; meta = 2 ceil(lens / 64) in all four fields (the M96 kernel 1's tile
 // meta) and, with vmeta, vmeta = (ceil(lens / 64), 0, 0, ceil(lens / 64)) (dkv_partial_v2's on the
-// M96 items: both lists over all blocks); tokens (no umask) get lens = len. One workgroup a list, 4
-// entries a thread at a time.
+// M96 items: both lists over all blocks); with bnd (MIX lists in the group layout, list b from
+// entry bnd.x, list a up to bnd.y) the group layout's (a_blk, 0, b0, b_blk) as vmeta and in tiles
+// as meta; tokens (no umask) get lens = len. One workgroup a list, 4 entries a thread at a time.
 __global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ idx,
                                                        const uint8_t* __restrict__ umask, int n,
                                                        int len, int ld, int num_kv,
@@ -203,7 +204,8 @@ __global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ i
                                                        int* __restrict__ out,
                                                        int* __restrict__ lens,
                                                        int4* __restrict__ meta,
-                                                       int4* __restrict__ vmeta) {
+                                                       int4* __restrict__ vmeta,
+                                                       const int2* __restrict__ bnd) {
     const int i = blockIdx.x;
     if (i >= n || ld < len) return;
     const long src = (long)i * ld, base = (long)i * len;
@@ -222,6 +224,13 @@ __global__ __launch_bounds__(256) void k1_lists_kernel(const int* __restrict__ i
     if (threadIdx.x) return;
     const int l = umask ? lens[i] : len, t = (l + 63) / 64 * 2;
     if (!umask) lens[i] = len;
+    if (bnd) {
+        const int2 b = bnd[i];
+        const int a = (b.y + 63) / 64, b0 = b.x / 64, nb = l > b.x ? t / 2 - b0 : 0;
+        meta[i] = make_int4(2 * a, 0, 2 * b0, 2 * nb);
+        vmeta[i] = make_int4(a, 0, b0, nb);
+        return;
+    }
     meta[i] = make_int4(t, t, t, t);
     if (vmeta) vmeta[i] = make_int4(t / 2, 0, 0, t / 2);
 }
@@ -297,21 +306,23 @@ int sparse_mla_bwd_dq_union(int64_t q, int64_t kv, int64_t dout, int64_t o, int6
 // The union lists of num_items items of g tokens (indices [num_tokens, topk]: the last item's
 // tokens may end early) into uidx / umask [num_items, lp] and ulen [num_items].
 int sparse_mla_bwd_union(int64_t indices, int num_items, int g, int topk, int num_tokens,
-                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen,
-                         int64_t stream) {
+                         int num_kv, int lp, int64_t uidx, int64_t umask, int64_t ulen, int half,
+                         int64_t bnd, int64_t stream) {
     if (g < 2 || g > 8 || num_kv > g1250::UNION_KV_MAX || lp % d576_t::BLOCK_KEYS ||
         lp < g * topk || g * topk > g1250::UNION_SLOTS)
         return SPARSE_MLA_BWD_ERR_SHAPE;
-    if (num_items < 1 || num_tokens <= (num_items - 1) * g || num_tokens > num_items * g)
+    if (num_items < 1 || num_tokens <= (num_items - 1) * g || num_tokens > num_items * g ||
+        half < 0 || (half && (half >= g || g > 4 || !bnd || bnd % 8)))
         return SPARSE_MLA_BWD_ERR_ARGS;
     // the map's fields: 2 / 4 / 8 bits a row
-    const auto k = g <= 2   ? g1250::union_kernel<2>
-                   : g <= 4 ? g1250::union_kernel<4>
-                            : g1250::union_kernel<8>;
+    const auto k = half ? (g <= 2 ? g1250::union_kernel<2, true> : g1250::union_kernel<4, true>)
+                   : g <= 2 ? g1250::union_kernel<2, false>
+                   : g <= 4 ? g1250::union_kernel<4, false>
+                            : g1250::union_kernel<8, false>;
     hipLaunchKernelGGL(k, dim3(num_items), dim3(g1250::UNION_THREADS), 0,
                        ptr_of<ihipStream_t>(stream), ptr_of<const int>(indices), g, topk,
                        num_tokens, num_kv, lp, ptr_of<int>(uidx), ptr_of<unsigned char>(umask),
-                       ptr_of<int>(ulen));
+                       ptr_of<int>(ulen), half, ptr_of<int2>(bnd));
     return (int)hipGetLastError();
 }
 
@@ -466,14 +477,15 @@ int sparse_mla_bwd_dkv_partial_rf(int64_t q, int64_t dout, int64_t p, int64_t ds
 
 int sparse_mla_bwd_k1_lists(int64_t idx, int64_t umask, int n, int width, int ld, int num_kv,
                             int64_t rows, int64_t out, int64_t lens, int64_t meta, int64_t vmeta,
-                            int64_t stream) {
+                            int64_t bnd, int64_t stream) {
     if (n < 1 || width < 4 || width % 4 || ld < width || ld % 4 || num_kv < 1 ||
-        (idx | rows | out | meta | vmeta) % 16 || umask % 4)
+        (idx | rows | out | meta | vmeta) % 16 || umask % 4 || bnd % 8 ||
+        (bnd && (!umask || !vmeta)))
         return SPARSE_MLA_BWD_ERR_ARGS;
     hipLaunchKernelGGL(k1_lists_kernel, dim3(n), dim3(256), 0, ptr_of<ihipStream_t>(stream),
                        ptr_of<const int>(idx), ptr_of<const uint8_t>(umask), n, width, ld,
                        num_kv, ptr_of<int>(rows), ptr_of<int>(out), ptr_of<int>(lens),
-                       ptr_of<int4>(meta), ptr_of<int4>(vmeta));
+                       ptr_of<int4>(meta), ptr_of<int4>(vmeta), ptr_of<const int2>(bnd));
     return (int)hipGetLastError();
 }
 

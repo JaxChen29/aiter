@@ -1753,6 +1753,8 @@ namespace py = pybind11;
           py::arg("uidx"),                          \
           py::arg("umask"),                         \
           py::arg("ulen"),                          \
+          py::arg("half"),                          \
+          py::arg("bnd"),                           \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dq_union",                \
           &sparse_mla_bwd_dq_union,                 \
@@ -1892,6 +1894,7 @@ namespace py = pybind11;
           py::arg("lens"),                          \
           py::arg("meta"),                          \
           py::arg("vmeta"),                         \
+          py::arg("bnd"),                           \
           py::arg("stream"));                       \
     m.def("sparse_mla_bwd_dkv_partial_v2",          \
           &sparse_mla_bwd_dkv_partial_v2,           \

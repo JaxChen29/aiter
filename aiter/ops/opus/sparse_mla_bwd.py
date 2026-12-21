@@ -171,6 +171,8 @@ def _make_ops(module):
         uidx: int,
         umask: int,
         ulen: int,
+        half: int,
+        bnd: int,
         stream: int,
     ) -> int: ...
 
@@ -320,6 +322,7 @@ def _make_ops(module):
         lens: int,
         meta: int,
         vmeta: int,
+        bnd: int,
         stream: int,
     ) -> int: ...
 
@@ -823,7 +826,20 @@ def _items(t, g, fill=0, pad=True):
 
 
 def _union_items(
-    ops, q, o, do, lse, idx, num_kv, g, seg, seg_len, timers, force=False, delta=None
+    ops,
+    q,
+    o,
+    do,
+    lse,
+    idx,
+    num_kv,
+    g,
+    seg,
+    seg_len,
+    timers,
+    force=False,
+    delta=None,
+    bnd=None,
 ):
     """q / o / do / lse as items [n, g H, ...] (_items: the tokens past T zero, lse +inf so that
     their P is 0) and the items' union lists (sparse_mla_bwd_union) cut to the longest one (a
@@ -838,6 +854,8 @@ def _union_items(
     ``delta`` [n, g H] (the asm kernel 1's): rowsum(o * do) by ODO-512, queued after the longest
     list's copy to pinned memory and before the host waits for it, so that it runs while the host
     waits and plans; the rows past the tokens' (a short last item's) 0, as ODO gives on 0 rows.
+    ``bnd`` [n, 2]: the lists in the group layout of the M96 kernel 1's two lists, tokens [0, g / 2)
+    and [g / 2, g), and bnd (list b's first entry, list a's end; sparse_mla_bwd_union).
     """
     T, H, _ = q.shape
     n = -(-T // g)
@@ -847,9 +865,10 @@ def _union_items(
     ulen = torch.empty(n, dtype=torch.int32, device=q.device)
     topk, stream = idx.shape[1], _raw_stream(q.get_device())
 
-    def union(ix, m, tokens):  # the lists of the m items of ix [tokens, topk]
+    def union(ix, m, tokens, h=0):  # the lists of the m items of ix [tokens, topk]
         args = (ix.data_ptr(), m, g, topk, tokens, num_kv, lp)
-        args += (uidx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), stream)
+        args += (uidx.data_ptr(), umask.data_ptr(), ulen.data_ptr(), h)
+        args += (bnd.data_ptr() if h else 0, stream)
         _check(ops.union(*args), "union")
 
     e = (
@@ -867,7 +886,7 @@ def _union_items(
         use = 3 * int(ulen[:m].sum()) <= 2 * m * g * topk
     if use:
         if force or m < n:
-            union(idx, n, T)
+            union(idx, n, T, 0 if bnd is None else g // 2)
         top = torch.empty((), dtype=torch.int32, device="cpu", pin_memory=True)
         top.copy_(ulen.max(), non_blocking=True)
         ready = torch.cuda.Event()
@@ -946,7 +965,16 @@ def _odo(ops, o, do, delta, rows):
 
 
 def _k1_inputs(
-    ops, run, items, num_kv, timers, pair=None, token_rows=None, vmeta=False, delta=None
+    ops,
+    run,
+    items,
+    num_kv,
+    timers,
+    pair=None,
+    token_rows=None,
+    vmeta=False,
+    delta=None,
+    bnd=None,
 ):
     """The asm kernel 1's inputs: its lists in the pre-pass format (k1_lists: a used entry is row |
     token bits << 24, an unused one its list's first row with no bit), their lengths, delta =
@@ -962,7 +990,8 @@ def _k1_inputs(
     (ODO's; a short last union item's rows past them are left to kernel 1's row bound), else all.
     Union lists (items) are read where _union_items left them (their rows lp apart); without
     pairs, k1_lists also copies them to the run's top-k [n, width]. delta: _union_items' (ODO
-    queued beside the lists' host sync), else ODO runs here.
+    queued beside the lists' host sync), else ODO runs here. bnd: _union_items' (MIX lists in the
+    group layout): k1_lists writes that layout's meta and vmeta.
     """
     q, o, do, lse = (t.contiguous() for t in run[:4])
     idx = run[4] if items else run[4].contiguous()
@@ -1002,7 +1031,8 @@ def _k1_inputs(
         mask = 0 if umask is None else umask.data_ptr()
         args = (idx.data_ptr(), mask, n, idx.shape[1], idx.stride(0), num_kv)
         args += (rows.data_ptr(), 0 if cut is None else cut.data_ptr(), lens.data_ptr())
-        args += (meta.data_ptr(), 0 if vmeta is None else vmeta.data_ptr(), stream)
+        args += (meta.data_ptr(), 0 if vmeta is None else vmeta.data_ptr())
+        args += (0 if bnd is None else bnd.data_ptr(), stream)
         _check(ops.k1_lists(*args), "k1_lists")
         idx = idx if cut is None else cut
     if delta is None:
@@ -1298,17 +1328,31 @@ def _sparse_mla_bwd_impl(
     ws = functools.partial(_ws_bytes, ops, num_kv)  # its workspace for a chunking
     pair = k1 and v2_on and _pair_plan(T, H, idx.shape[1], num_kv, num_chunks, grid, ws)
     delta = None  # kernel 1's on union items, made beside their lists' sync
+    bnd = None  # the M96 kernel 1's union items with v2: lists in the group layout
     if not pair:
         plan = _union_plan(H, idx.shape[1], num_kv, k1 and k1[1])
         if k1 and k1[1] != (plan[0] if plan else 1):  # its code object's items
             k1 = None
         if plan:
+            shape = (-(-T // plan[0]), plan[0] * H)
             if k1:
-                shape = (-(-T // plan[0]), plan[0] * H)
                 delta = torch.empty(shape, dtype=torch.float32, device=q.device)
+            if k1 and v2_on and shape[1] == 96:
+                bnd = torch.empty((shape[0], 2), dtype=torch.int32, device=q.device)
             run = (
                 _union_items(
-                    ops, q, o, do, lse, idx, num_kv, *plan, timers, bool(k1), delta
+                    ops,
+                    q,
+                    o,
+                    do,
+                    lse,
+                    idx,
+                    num_kv,
+                    *plan,
+                    timers,
+                    bool(k1),
+                    delta,
+                    bnd,
                 )
                 or run
             )
@@ -1364,7 +1408,7 @@ def _sparse_mla_bwd_impl(
         if k1 and tc <= most:
             vm = bool(hr and v2_on)
             run, k1_in = _k1_inputs(
-                ops, run, items, num_kv, timers, vmeta=vm, delta=delta
+                ops, run, items, num_kv, timers, vmeta=vm, delta=delta, bnd=bnd
             )
             k1 = (k1[0], *k1_in[:4])
         else:

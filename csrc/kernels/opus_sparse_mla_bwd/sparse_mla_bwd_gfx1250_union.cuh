@@ -14,6 +14,10 @@
 // follow the marked rows as entries of that token alone, sorted by (row, token).  A thread scans
 // an odd count of map words (b32 reads without bank conflicts), so its marked rows stay in order;
 // its loops run per nonzero field, and the scans' sums are DPP wave sums.
+// MIX (the M96 kernel 1's items of two lists, tokens [0, half) and [half, g)): the list in the
+// group layout of dkv_partial_v2, list a's own rows, the shared ones, list a's repeats, list b's
+// own rows, list b's repeats (rows in KV row order, repeats in (row, token) order), and bnd =
+// (list b's first entry, list a's end); each row's entries keep their order.
 #pragma once
 #include "sparse_mla_bwd_gfx1250_common.cuh"
 
@@ -31,11 +35,11 @@ __device__ __forceinline__ int union_wave_sum(int x, int lane) {
     return x + (lane >= 16 ? __builtin_amdgcn_readlane(x, 15) : 0);
 }
 
-template <int B>
+template <int B, bool MIX>
 __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, int g, int topk,
                                                               int num_tokens, int num_kv, int lp,
                                                               int* uidx, unsigned char* umask,
-                                                              int* ulen) {
+                                                              int* ulen, int half, int2* bnd) {
     static_assert(UNION_THREADS / WAVE == WAVE, "the waves' sums are scanned a lane a wave");
     // a field is nonzero iff its high bit or the carry of its low bits plus LO is set
     constexpr int R = 32 / B;
@@ -47,11 +51,13 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
     __shared__ __attribute__((aligned(16))) unsigned stage[UNION_SLOTS];
     __shared__ unsigned spare[WAVE];   // the invalid slots' atomics, a word a lane
     __shared__ int wsum[UNION_THREADS / WAVE], ndup;
+    __shared__ int wsum2[UNION_THREADS / WAVE], nbrep;   // MIX: the class sums, list b's repeats
     const int item = opus::block_id_x(), tid = opus::thread_id_x();
     // launch guards: a bad launch exits (the LDS arrays' bounds, the fields' width, an item past
     // the tokens)
     if (num_kv < 1 || num_kv > UNION_KV_MAX || topk < 1 || g < 1 || g > B ||
-        g * topk > UNION_SLOTS || lp < g * topk || lp % 64 || num_tokens <= item * g)
+        g * topk > UNION_SLOTS || lp < g * topk || lp % 64 || num_tokens <= item * g ||
+        (MIX && (half < 1 || half >= g)))
         return;
     const int lane = tid % WAVE, w = tid / WAVE, nw = (num_kv + R - 1) / R;
     // the thread's slots tid + k UNION_THREADS first, all loads in flight under the map's zeroing
@@ -65,6 +71,7 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
     for (int i = 4 * tid; i < nw; i += 4 * UNION_THREADS)
         *reinterpret_cast<uint4*>(map + i) = make_uint4(0, 0, 0, 0);
     if (tid == 0) ndup = 0;
+    if (MIX && tid == 0) nbrep = 0;
     __syncthreads();
     // the slots' atomics 4 at a time in flight (an invalid slot ORs 0 into its lane's spare word),
     // then their repeats; slot e's token e / topk = 2 e tdiv >> 32 (exact: e topk < 2^31)
@@ -77,7 +84,7 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
             const int e = tid + (k0 + k) * UNION_THREADS;
             const unsigned r = e < ns ? rs[k0 + k] : ~0u, i = __umulhi(2 * e, tdiv);
             const bool ok = r < (unsigned)num_kv;
-            key[k] = 8 * r + i;
+            key[k] = 8 * r + i | (MIX && i >= (unsigned)half ? 1u << 31 : 0u);
             bit[k] = ok ? 1u << (B * (r % R) + i) : 0u;
             old[k] = atomicOr(ok ? &map[r / R] : &spare[lane], bit[k]);
         }
@@ -104,11 +111,14 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
                 }
             }
         __syncthreads();
+        int nb = 0;   // MIX: list b's repeats (key bit 31)
 #pragma unroll
         for (int k = 0; k < SPT; ++k) {
             const int i = tid + k * UNION_THREADS;
             rep[k] = i < nd ? stage[i] : 0u;
+            if constexpr (MIX) nb += rep[k] >> 31;
         }
+        if (MIX && nb) atomicAdd(&nbrep, nb);
     }
     // thread t stages the marked rows of words [t W, t W + W) from its exclusive prefix on, W odd
     const int W = (nw + UNION_THREADS - 1) / UNION_THREADS | 1;
@@ -126,27 +136,60 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
         }
         for (; i < w1; ++i) f(i, map[i]);
     };
-    int cnt = 0;
-    words([&](int, unsigned v) { cnt += __builtin_popcount(nonzero(v)); });
-    const int inc = union_wave_sum(cnt, lane);
+    // MIX: a field's tokens of list a (AF) and of list b (BF); cas = list a's own | shared << 16
+    const unsigned AF = ONES * ((1u << half) - 1), BF = ONES * ((1u << B) - 1) & ~AF;
+    int cnt = 0, cas = 0;
+    words([&](int, unsigned v) {
+        cnt += __builtin_popcount(nonzero(v));
+        if constexpr (MIX) {
+            const unsigned ha = nonzero(v & AF), hb = nonzero(v & BF);
+            cas += __builtin_popcount(ha & ~hb) + (__builtin_popcount(ha & hb) << 16);
+        }
+    });
+    const int inc = union_wave_sum(cnt, lane), inc2 = MIX ? union_wave_sum(cas, lane) : 0;
     if (lane == WAVE - 1) wsum[w] = inc;
+    if (MIX && lane == WAVE - 1) wsum2[w] = inc2;
     __syncthreads();   // also every thread's repeats read
     // lane u: the entries of waves 0 .. u
     const int z = union_wave_sum(wsum[lane], lane);
     int len = __builtin_amdgcn_readlane(z, WAVE - 1);
     unsigned* out = stage + inc - cnt + (w ? __builtin_amdgcn_readlane(z, w - 1) : 0);
+    // MIX: the classes' totals (na, nsh; list a's repeats nra) and the thread's next slot in each
+    // (list a's own, shared, list b's own) as 16-bit fields of one word: a select among captured
+    // counters would put them in scratch
+    int na = 0, nsh = 0, nra = 0;
+    unsigned long long slot = 0;
+    if constexpr (MIX) {
+        const int z2 = union_wave_sum(wsum2[lane], lane);
+        const int t2 = __builtin_amdgcn_readlane(z2, WAVE - 1);
+        const int p2 = inc2 - cas + (w ? __builtin_amdgcn_readlane(z2, w - 1) : 0);
+        const int pa = p2 & 0xffff, ps = p2 >> 16, pb = (int)(out - stage) - pa - ps;
+        na = t2 & 0xffff, nsh = t2 >> 16, nra = nd - nbrep;
+        slot = pa | (unsigned long long)(na + ps) << 16 |
+               (unsigned long long)(na + nsh + nra + pb) << 32;
+    }
     // the marked rows, one a nonzero field
     words([&](int i, unsigned v) {
+        const unsigned ha = nonzero(v & AF), hb = nonzero(v & BF);
         for (unsigned nz = nonzero(v); nz; nz &= nz - 1) {
             const unsigned b = __builtin_ctz(nz);   // the field's high bit
-            *out++ = (R * i + b / B) | (v >> (b + 1 - B) & ((1u << B) - 1)) << 24;
+            const unsigned e = (R * i + b / B) | (v >> (b + 1 - B) & ((1u << B) - 1)) << 24;
+            if constexpr (MIX) {
+                const int c = hb >> b & 1 ? 32 - 16 * (ha >> b & 1) : 0;   // own a, shared, own b
+                stage[slot >> c & 0xffff] = e;
+                slot += 1ull << c;
+            } else {
+                *out++ = e;
+            }
         }
     });
-    if (nd) {
+    if (nd) {   // MIX: list a's repeats after the shared rows, list b's after its own
 #pragma unroll
         for (int k = 0; k < SPT; ++k) {
             const int i = tid + k * UNION_THREADS;
-            if (i < nd) stage[len + i] = (rep[k] >> 3) | (1u << (rep[k] & 7)) << 24;
+            const unsigned r = MIX ? rep[k] & 0x7fffffffu : rep[k];
+            if (i < nd)
+                stage[MIX && i < nra ? na + nsh + i : len + i] = (r >> 3) | (1u << (r & 7)) << 24;
         }
         len += nd;
     }
@@ -167,6 +210,7 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
     for (int q = mend / 4 + tid; q < lp / 4; q += UNION_THREADS)
         reinterpret_cast<int4*>(uo)[q] = make_int4(-1, -1, -1, -1);
     if (tid == 0) ulen[item] = len;
+    if (MIX && tid == 0) bnd[item] = make_int2(na, na + nsh + nra);
 }
 
 }   // namespace opus_sparse_mla_bwd::gfx1250
