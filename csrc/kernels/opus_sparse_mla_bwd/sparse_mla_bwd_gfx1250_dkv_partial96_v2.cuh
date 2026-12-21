@@ -5,8 +5,8 @@
 // sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh: an item's two lists, 64 + 32 record heads (H 96
 // tokens) or 48 + 48 (MIX: union items of 2 or 4 tokens), as 3 head groups, list 0 over union
 // blocks 0 .. a_blk - 1 and list 1 over blocks b0 .. b0 + b_blk - 1 (meta: a_blk, 0, b0, b_blk).
-// Only the present lists' used head quarters are copied, into compact LDS slots (an absent list's
-// quarter of a MIX group reads zeros); the WMMAs run in 3 + 2 column tiles, and the bf16 output
+// Only the present lists' used head quarters are copied, by TDM tile loads, into compact LDS slots (an
+// absent list's quarter of a MIX group reads zeros); the WMMAs run in 3 + 2 column tiles, and the bf16 output
 // halves rotate through 4 buffers and go out by TDM scatter stores, as there; a block's code is
 // specialized on the wave's half, as there.
 #pragma once
@@ -70,28 +70,32 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
     auto has_a = [&](int j) { return j < mt.x; };
     auto has_b = [&](int j) { return j >= mt.z && j - mt.z < mt.w; };
 
-    // block j's present lists' records into slots 0, 1 in list order: a list's used quarters 0 ..
-    // NQ - 1 of each key half (MIX lists of 48 heads: 3; else list 0's 64 heads 4, list 1's 32:
-    // 2).  Async copies a wave: list 0 4 (MIX: 4 on waves 0-3, 2 on waves 4-7), list 1 2 (MIX: as
-    // list 0).
-    const long tb = (long)topk_tok * 128;
-    const char* g_rds = reinterpret_cast<const char*>(kargs.ptr_ds) + 2 * qt * tb;
-    const char* g_rp = reinterpret_cast<const char*>(kargs.ptr_p) + 2 * qt * tb;
+    // block j's present lists' records into slots 0, 1 in list order by TDM tile loads. A list's record block of one
+    // tensor is 64 rows of 128 B (kernel 1's layout, copied unchanged) at row t topk_tok + 64 (its block) of the item's
+    // 2 topk_tok rows; its used quarters are rows 32 h .. 32 h + 8 NQ - 1 of key half h (MIX lists of 48 heads: NQ 3;
+    // else list 0's 64 heads 4, a whole block in one tile, list 1's 32: 2, one tile a key half, so the slots keep
+    // their layout). Wave 4 + 2 s + k loads slot s's tensor k (dS, P); waves 4-7 store no rows: at most 2 TDM ops in
+    // flight a wave.
+    using rec_window = opus::tdm<bf16_t, opus::seq<64, 64>,
+                                 opus::tdm_traits::cache<opus::tdm_traits::make_cache_policy(
+                                     opus::tdm_traits::load_temporal_hint::non_temporal,
+                                     opus::tdm_traits::scope::cu)>>;
+    const long ub = (long)2 * qt * topk_tok * 64;   // the item's records, elements
     const unsigned rec_lds = lds_addr(rec_smem);
     auto copy_block = [&](int j, int x) {
         const bool ha = has_a(j), hb = has_b(j);
         static_for<2>([&](auto tc) {
             constexpr int t = decltype(tc)::value, NQ = MIX ? 3 : t ? 2 : 4;
-            if (t ? hb : ha) {
-                const long go = t ? tb + (long)(j - mt.z) * 8192 : (long)j * 8192;
-                const unsigned l = rec_lds + x * 2 * RT + (t && ha) * 8192;
-                static_for<(NQ + 1) / 2>([&](auto kc) {
-                    const int i = tid + 256 * decltype(kc)::value;
-                    const int c = i / (NQ * 64) * 4096 + i % (NQ * 64) * 16;
-                    if (i < NQ * 128) {
-                        async_copy16<0, 1>(g_rds + go + c, l + c);
-                        async_copy16<0, 1>(g_rp + go + c, l + c + RT);
-                    }
+            const int s = t && ha, k = wave & 1;
+            if ((t ? hb : ha) && wave >> 1 == 2 + s) {
+                const unsigned row = unsigned(t * topk_tok + 64 * (t ? j - mt.z : j));
+                const unsigned l = rec_lds + x * 2 * RT + s * 8192 + k * RT;
+                static_for<NQ == 4 ? 1 : 2>([&](auto hc) {
+                    constexpr int h = decltype(hc)::value;
+                    auto w = opus::make_tdm<rec_window>(l + h * 4096, (k ? kargs.ptr_p : kargs.ptr_ds) + ub, 64u,
+                                                        unsigned(2 * topk_tok), 64ul, 0u, row + 32 * h);
+                    if constexpr (NQ < 4) w.set_tile_dim1(8 * NQ);
+                    tdm_issue<rec_window, false>(w.make_descriptor());
                 });
             }
         });
@@ -225,15 +229,16 @@ __global__ __launch_bounds__(256, 2) void dkv_partial_grp96_kernel(
     const partial_row_stores<D, OP> rows_out(kargs, lds_addr(out_smem), qt);
     auto store_half = [&](int ob, int dest) { rows_out.store(ob, dest, wave); };
 
-    // Block b's async ops are the record copies of block b + 1, its TDM ops the row stores of
-    // half 0 and half 1; buffer reuse as in sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh.
+    // Block b's TDM ops are the record loads of block b + 1 (waves 4-7) and the row stores of half 0 and
+    // half 1 (waves 0-3); buffer reuse as in sparse_mla_bwd_gfx1250_dkv_partial_v2.cuh.
     int dn0 = dest_tok[lane], dn1 = dest_tok[32 + lane];
     for (int b = 0; b < nblk; ++b) {
         const int x = b % NRB;
         const bool next = b + 1 < nblk;
         const int ob0 = 2 * b % NOB * OUT, ob1 = (2 * b + 1) % NOB * OUT;
-        wait_async<0>();    // block b's records
-        wait_tensor<2>();   // block b - 2's row stores: its output halves are this block's
+        // waves 0-3: block b - 2's row stores (its output halves are this block's); 4-7: block b's records
+        if (wave < 4) wait_tensor<2>();
+        else wait_tensor<0>();
         wait_lds();
         lds_barrier();
         const int dest0 = dn0, dest1 = dn1;
