@@ -1644,6 +1644,27 @@ __global__ __launch_bounds__(256) void zero_kernel(uint4* p, uint64_t n16, unsig
         p[i] = make_uint4(0, 0, 0, 0);
 }
 
+// bf16 bits of x, rounded to nearest even (NaN to 0x7FC0), as torch rounds
+__device__ __forceinline__ unsigned int bf16_rne(float x)
+{
+    const unsigned int u = __float_as_uint(x);
+    return (u & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FC0u : (u + 0x7FFFu + (u >> 16 & 1u)) >> 16;
+}
+
+// Merge: out[i] = a[i] + b[i] in fp32, rounded once to bf16; word i (4 floats) on thread i.
+__global__ __launch_bounds__(256) void merge_kernel(const float4* __restrict__ a,
+                                                    const float4* __restrict__ b,
+                                                    uint2* __restrict__ out,
+                                                    uint64_t n4)
+{
+    const uint64_t i = blockIdx.x * 256ull + threadIdx.x;
+    if(i >= n4)
+        return;
+    const float4 x = a[i], y = b[i];
+    out[i] = make_uint2(bf16_rne(x.x + y.x) | bf16_rne(x.y + y.y) << 16,
+                        bf16_rne(x.z + y.z) | bf16_rne(x.w + y.w) << 16);
+}
+
 // Checks the shapes of g-token items of topk.
 void check(int64_t num_tokens, int64_t topk_k, int64_t topk_stride, int64_t g, int64_t num_kv)
 {
@@ -2317,5 +2338,31 @@ AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(sparse_mla_bwd_zero,
                        reinterpret_cast<uint4*>(p),
                        static_cast<uint64_t>(n_bytes / 16),
                        static_cast<unsigned int>(n_wg));
+    HIP_CALL(hipGetLastError());
+}
+
+// out (bf16) = a + b (fp32), n elements (a multiple of 4; a and b 16-byte aligned, out 8-byte
+// aligned), each sum rounded once: a call's dkv and its copy into dKV of kv's dtype.
+AITER_CTYPES_DEFINE_ENTRYPOINT_VOID(sparse_mla_bwd_merge,
+                                    (size_t a, size_t b, size_t out, int64_t n, hipStream_t stream),
+                                    (a, b, out, n, stream))
+{
+    AITER_CHECK(a % 16 == 0 && b % 16 == 0 && out % 8 == 0 && n >= 0 && n % 4 == 0 &&
+                    n / 4 / 256 < INT32_MAX,
+                "sparse_mla_bwd_merge: bad buffers, ",
+                n,
+                " elements");
+    if(n == 0)
+        return;
+    const uint64_t n4 = n / 4;
+    hipLaunchKernelGGL(merge_kernel,
+                       dim3((n4 + 255) / 256),
+                       dim3(256),
+                       0,
+                       stream,
+                       reinterpret_cast<const float4*>(a),
+                       reinterpret_cast<const float4*>(b),
+                       reinterpret_cast<uint2*>(out),
+                       n4);
     HIP_CALL(hipGetLastError());
 }

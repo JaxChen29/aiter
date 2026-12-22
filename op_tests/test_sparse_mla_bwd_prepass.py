@@ -15,7 +15,8 @@ the pair pre-pass (its g = 1 lists against the g = 1 pre-pass's) and the pair pr
 4 items, plain and in WORD order, at g = 4 also on the row map (tokens without repeated rows, a pair
 with a repeat, num_kv at and past its bound), and the list pair pre-pass of g = 5 items (H = 12),
 also on rows a token selects twice, empty pairs and a short last pair, and of g = 2 and 4 items on
-rows no token selects twice, equal to the item pair pre-pass's plain layout there. ``perf``: the
+rows no token selects twice, equal to the item pair pre-pass's plain layout there, and the merge of
+a call's two fp32 dkv buffers into bf16 against torch's add and cast. ``perf``: the
 g-token lists of GLM-5.3 and Kimi-K3.1 at
 CP x TP = 8 (TOPK 2048, random rows, none twice in a token, as an indexer's top-k), plain and
 chunked, at g = 1 the pair pre-pass, which builds those lists too, and at g = 2 and 4 the pair
@@ -35,6 +36,7 @@ from aiter.ops.sparse_mla_bwd_prepass import (
     sparse_mla_bwd_item_pair_prepass_ref,
     sparse_mla_bwd_list_pair_prepass,
     sparse_mla_bwd_list_pair_prepass_ref,
+    sparse_mla_bwd_merge,
     sparse_mla_bwd_pair_row_prepass,
     sparse_mla_bwd_pair_row_prepass_ref,
     sparse_mla_bwd_row_prepass,
@@ -342,6 +344,21 @@ def check_exact():
             cases += 1
             if not bool((rec == 1).all()):
                 failures.append(f"list pair g={g} T={T} K={K} {how}: gated off wrote")
+    # the merge: one fp32 add, rounded to nearest even as torch rounds; NaN, infinities, a sum past
+    # the largest float, one that rounds up to bf16's infinity and rounding ties (no denormals: the
+    # kernel's adds flush them), and a last workgroup in part
+    special = [(float("nan"), 1.0), (float("inf"), 1.0), (float("inf"), -float("inf"))]
+    special += [(3.4e38, 3.4e38), (3.4e38, 0.0), (1 + 2**-8, 0.0), (1 + 3 * 2**-8, 0.0)]
+    special += [(-1 - 2**-8, 0.0)]
+    for n in (8, 1200, 64 * 576):
+        a, b = (torch.randn(n, generator=gen, device="cpu") * x for x in (1e3, 1.0))
+        a[:8], b[:8] = torch.tensor(special).t()
+        a, b = a.cuda(), b.cuda()
+        out = torch.empty(n, dtype=torch.bfloat16)
+        sparse_mla_bwd_merge(a, b, out)
+        cases += 1
+        if not torch.equal(out.view(torch.int16), (a + b).bfloat16().view(torch.int16)):
+            failures.append(f"merge n={n}")
     return cases, failures
 
 

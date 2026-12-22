@@ -15,9 +15,9 @@ A call runs three steps:
 - The main kernel: dq and dkv in one pass. A workgroup takes one item, the g * H query rows of
   its tokens in the flattened [T * H] view, and walks its list in tiles of 32 KV rows. Each
   tile's dkv goes out as fp32 atomics: from waves on the first AID's XCCs into dkv, from the
-  second AID's into a second buffer that is added to dkv after the kernel, into a new tensor
-  unless dkv is ``dkv_out``. dq stays in registers over the whole list, so it is deterministic
-  and does not depend on the order of each token's top-k.
+  second AID's into a second buffer. After the kernel the two are added: into ``dkv_out``, or into
+  a new tensor of kv's dtype, each sum rounded once. dq stays in registers over the whole list, so
+  it is deterministic and does not depend on the order of each token's top-k.
 
 H = 24, 32 and 48 can also run 96-row items, of 4, 3 and 2 tokens, which are cheaper when
 neighbouring tokens share most of their rows. The choice stays on the device. A choose launch of
@@ -66,6 +66,7 @@ from .sparse_mla_bwd_prepass import (
     sparse_mla_bwd_choose,
     sparse_mla_bwd_item_pair_prepass,
     sparse_mla_bwd_list_pair_prepass,
+    sparse_mla_bwd_merge,
     sparse_mla_bwd_pair_row_prepass,
     sparse_mla_bwd_row_prepass,
     sparse_mla_bwd_zero,
@@ -396,20 +397,21 @@ def _split_lists(topk_indices, H, g, num_kv, mode, beside, lists=None):
     return (*out, records)
 
 
-def _items(T, H, TOPK):
-    """Tokens per item g at H heads, once T and TOPK fit the kernels' lists."""
+def supports(T, H, TOPK, num_kv):
+    """Whether the kernels take T tokens of H heads, a top-k of TOPK and num_kv KV rows (Q/K 576,
+    V/O 512; the op's checks bound TOPK at 2048, so g * TOPK <= MAX_KEYS): T > 0, H in _KERNELS, T a
+    multiple of g at H = 8, 16 and 32 (the H = 12 and 24 kernels bound their rows at T * H; the
+    union kernels read whole items), and q, dkv and the row lists below 4 GiB (the kernels address
+    them with 32-bit offsets)."""
     if H not in _KERNELS:
-        raise NotImplementedError(
-            f"{_NAME} on gfx1250: needs H in {sorted(_KERNELS)}, got {H}"
-        )
+        return False
     g = _KERNELS[H][1]
-    # The H = 12 and 24 kernels bound their rows at T * H; the union kernels read whole items.
-    if T % g and H in (8, 16, 32):
-        raise NotImplementedError(f"{_NAME} on gfx1250: H = {H} needs T % {g} == 0")
-    # The kernels address the lists with 32-bit offsets.
-    if -(-T // g) * list_stride(g, TOPK) * 4 >= 1 << 32:
-        raise NotImplementedError(f"{_NAME} on gfx1250: the row lists over 4 GiB")
-    return g
+    return (
+        T > 0
+        and not (T % g and H in (8, 16, 32))
+        and -(-T // g) * list_stride(g, TOPK) * 4 < 1 << 32
+        and max(T * H * 1152, num_kv * 2304) < 1 << 32
+    )
 
 
 def _prepass(topk_indices, H, g, num_kv, odo=None):
@@ -422,7 +424,12 @@ def sparse_mla_bwd_prepass_asm(topk_indices, num_heads, num_kv):
     checks of ``sparse_mla_bwd_prepass`` passed."""
     require_gfx1250_asm(_NAME)
     T, TOPK = topk_indices.shape
-    return _prepass(topk_indices, num_heads, _items(T, num_heads, TOPK), num_kv)
+    if not supports(T, num_heads, TOPK, num_kv):
+        raise NotImplementedError(
+            f"{_NAME} on gfx1250: the kernels don't take T = {T}, H = {num_heads}, "
+            f"TOPK = {TOPK} and num_kv = {num_kv}"
+        )
+    return _prepass(topk_indices, num_heads, _KERNELS[num_heads][1], num_kv)
 
 
 def _fingerprint(t):
@@ -460,33 +467,27 @@ def sparse_mla_bwd_asm(
     dkv_out=None,
     prepass=None,
 ):
-    """``sparse_mla_bwd`` on gfx1250, for inputs its checks passed."""
+    """``sparse_mla_bwd`` on gfx1250, for inputs its checks and ``supports`` passed: kv of
+    num_kv rows of 576 in any of the op's pool shapes, dkv_out None or contiguous."""
     require_gfx1250_asm(_NAME)
-    T, H, d_qk = q.shape
-    num_kv, TOPK = kv.shape[0], topk_indices.shape[1]
-    if d_qk != 576 or o.shape[2] != 512:
-        raise NotImplementedError(
-            f"{_NAME} on gfx1250: needs Q/K 576 and V 512, got {d_qk} and {o.shape[2]}"
-        )
+    H, num_kv = q.shape[1], kv.numel() // 576
     if prepass is None:
-        g = _items(T, H, TOPK)
+        g = _KERNELS[H][1]
     else:
         _check_prepass(prepass, topk_indices, H, num_kv)
-    # The kernels address q and dkv with 32-bit offsets.
-    if max(T * H * 1152, num_kv * 2304) >= 1 << 32:
-        raise NotImplementedError(f"{_NAME} on gfx1250: q or dkv over 4 GiB")
 
-    q, kv, o, do, lse = (t.contiguous() for t in (q, kv, o, do, lse))
+    q, o, do, lse = (t.contiguous() for t in (q, o, do, lse))
+    kv2 = kv.reshape(num_kv, 576).contiguous()
     delta = torch.empty_like(lse)
-    # Without dkv_out both buffers are the call's, zeroed in one fill, and their sum goes to a
-    # new tensor: an in-place sum's plain stores into lines that the other AID's atomics left
-    # dirty are slow.
+    # Without dkv_out both buffers are the call's, zeroed in one fill, and their sum, rounded to
+    # kv's dtype, goes to a new tensor: an in-place sum's plain stores into lines that the other
+    # AID's atomics left dirty are slow.
     if dkv_out is None:
-        zeroed = torch.empty((2, *kv.shape), dtype=torch.float32, device=kv.device)
+        zeroed = torch.empty((2, num_kv, 576), dtype=torch.float32, device=kv.device)
         dkv, dkv_copy = zeroed
     else:
-        dkv, dkv_copy = dkv_out, torch.empty_like(dkv_out)
-        zeroed = dkv_copy
+        dkv = dkv_out.view(num_kv, 576)
+        dkv_copy = zeroed = torch.empty_like(dkv)
     if prepass is None:
 
         def odo(any_order):
@@ -506,7 +507,7 @@ def sparse_mla_bwd_asm(
             dkv,
             dkv_copy,
             q_,
-            kv,
+            kv2,
             do_,
             lse_,
             delta_,
@@ -534,7 +535,7 @@ def sparse_mla_bwd_asm(
             records[0],
             records[1],
             q,
-            kv,
+            kv2,
             do,
             lse,
             delta,
@@ -560,8 +561,12 @@ def sparse_mla_bwd_asm(
             run_if,
             _KERNELS[H][1] * H,
         )
-    dkv = torch.add(dkv, dkv_copy, out=dkv_out)
+    if dkv_out is None:
+        dkv_out = torch.empty(kv.shape, dtype=kv.dtype, device=kv.device)
+        sparse_mla_bwd_merge(dkv, dkv_copy, dkv_out)
+    else:
+        dkv.add_(dkv_copy)
     d_sink = None
     if attn_sink is not None:
         d_sink = -(torch.exp(attn_sink - lse) * delta).sum(0)
-    return dq, dkv, d_sink
+    return dq, dkv_out, d_sink

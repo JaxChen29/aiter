@@ -51,7 +51,8 @@ own item's mask. Its unions are written up to the end of their last 64-entry blo
 reads.
 
 ``sparse_mla_bwd_zero`` zeroes a buffer on few workgroups, so that list launches after it with
-``any_order`` run beside it: a call zeroes its dkv buffers so.
+``any_order`` run beside it: a call zeroes its dkv buffers so. ``sparse_mla_bwd_merge`` adds them
+into a bf16 dKV at the call's end, each sum rounded once.
 """
 
 import functools
@@ -206,6 +207,14 @@ def _list_pair_prepass(
 def _zero(p: int, n_bytes: int, n_wg: int) -> None: ...
 
 
+@compile_ops(
+    "module_sparse_mla_bwd_prepass",
+    fc_name="sparse_mla_bwd_merge",
+    ffi_type="ctypes",
+)
+def _merge(a: int, b: int, out: int, n: int) -> None: ...
+
+
 def list_stride(g: int, topk: int) -> int:
     """Entries per item: g * topk rounded up to a whole 32-row tile."""
     return -(-(g * topk) // 32) * 32
@@ -281,6 +290,12 @@ def sparse_mla_bwd_zero(t):
     """Zeroes ``t`` (contiguous, 16-byte aligned, a multiple of 16 bytes) on one workgroup a CU,
     in order: list launches after it with ``any_order`` run beside it."""
     _zero(t.data_ptr(), t.numel() * t.element_size(), _cus(t.device))
+
+
+def sparse_mla_bwd_merge(a, b, out):
+    """``out`` = a + b in fp32, rounded once to bf16, to nearest even: ``a`` and ``b`` contiguous
+    fp32, ``out`` contiguous bf16, as many elements, a multiple of 4."""
+    _merge(a.data_ptr(), b.data_ptr(), out.data_ptr(), a.numel())
 
 
 def sparse_mla_bwd_pair_row_prepass(
