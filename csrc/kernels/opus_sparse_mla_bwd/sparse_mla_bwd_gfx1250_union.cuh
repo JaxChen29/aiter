@@ -9,7 +9,8 @@
 // token.  One CTA per item marks the rows of the valid slots in an LDS map of the KV pool (a field
 // of B >= g bits a row, R = 32 / B rows a word; bit i: token i), then stages the marked rows in
 // order in LDS (row | bits << 24) and writes them out by 16-byte stores: the list ([items, lp], -1
-// past its length), the token bits (0 past the length, up to whole 64-key blocks) and the length.
+// past its length), the token bits (0 past the length, up to whole 64-key blocks, one at least: dq
+// reads one of an empty list) and the length.
 // A row a token holds k > 1 times counts k times (as in the token kernels): its other k - 1 slots
 // follow the marked rows as entries of that token alone, sorted by (row, token).  A thread scans
 // an odd count of map words (b32 reads without bank conflicts), so its marked rows stay in order;
@@ -193,8 +194,9 @@ __global__ __launch_bounds__(UNION_THREADS) void union_kernel(const int* idx, in
         }
         len += nd;
     }
-    // past the length up to whole 64-key blocks: row -1 (rows sign-extend from 24 bits), bits 0
-    const int mend = (len + 63) / 64 * 64;
+    // past the length up to whole 64-key blocks, one at least (dq_union reads a block of an empty
+    // list): row -1 (rows sign-extend from 24 bits), bits 0
+    const int mend = max(64, (len + 63) / 64 * 64);
     if (len + tid < mend) stage[len + tid] = 0xffffffu;
     __syncthreads();
     // 4 entries a thread at a time up to mend, then the list's -1 pads
