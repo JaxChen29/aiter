@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <hip/hip_ext.h>
 #include <hip/hip_runtime.h>
 #include <iostream>
 #include <memory>
@@ -177,6 +178,8 @@ struct AiterAsmKernelArgs
     int cluster_z = 1;
 
     unsigned int smem = 0;
+    // hipExtAnyOrderLaunch: the kernel may start before the stream's previous kernel ends
+    unsigned int flags = 0;
 };
 
 static const std::string get_gpu_arch();
@@ -421,6 +424,24 @@ class AiterAsmKernelFast
 #endif
         }
 
+        if(kargs.flags)
+        {
+            HIP_CALL_LAUNCH(hipExtModuleLaunchKernel(kernel_func,
+                                                     kargs.gdx * kargs.bdx,
+                                                     kargs.gdy * kargs.bdy,
+                                                     kargs.gdz * kargs.bdz,
+                                                     kargs.bdx,
+                                                     kargs.bdy,
+                                                     kargs.bdz,
+                                                     kargs.smem,
+                                                     kargs.stream,
+                                                     nullptr,
+                                                     (void**)&config,
+                                                     nullptr,
+                                                     nullptr,
+                                                     kargs.flags));
+            return;
+        }
         HIP_CALL_LAUNCH(hipModuleLaunchKernel(kernel_func,
                                               kargs.gdx,
                                               kargs.gdy,
