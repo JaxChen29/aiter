@@ -1,8 +1,10 @@
 # Sparse MLA backward, Q/K 576 and V/O 512 (gfx1250 B0)
 
-`aiter.ops.opus.sparse_mla_bwd` runs these kernels on gfx1250 through
+`aiter.ops.opus.sparse_mla_bwd` runs these kernels on gfx1250 (its sp3 backend, the default for
+the calls that it takes; `AITER_ENABLE_SPARSE_MLA_BWD_OPUS=1` runs OPUS instead) through
 `aiter/ops/sparse_mla_bwd_asm.py` and `csrc/py_itfs_cu/asm_sparse_mla_bwd.cu`, whose argument
-structs give each kernel's argument layout.
+structs give each kernel's argument layout. The `opus_k1_*.co` objects beside them are the OPUS
+backend's asm kernel 1 (`K1_ASM` in `aiter/ops/opus/sparse_mla_bwd.py`).
 
 | Code object | Computes | Runs at | Work item of one workgroup |
 |---|---|---|---|

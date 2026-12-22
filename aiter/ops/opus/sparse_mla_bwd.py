@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Sparse MLA training backward with a wide Q/K and a narrow V (OPUS, gfx950 and gfx1250).
+"""Sparse MLA training backward with a wide Q/K and a narrow V: OPUS (gfx950 and gfx1250) and sp3
+(gfx1250).
 
 The op is the absorbed MLA of DeepSeek-V3.2 / V4, GLM-5.x and Kimi-K3.1 DSA. All heads share one KV
 row per token: ``kv = [latent | rope]``. K is the full row. V is the latent only. For GLM-5.3 and
@@ -21,7 +22,19 @@ The forward is ``sparse_mla_fwd(..., return_lse=True)`` on a bf16 pool of D_qk-w
 uses the natural log and includes the sink. This backward uses the same convention. It accepts the
 bf16 pool shapes of the forward.
 
-Kernels (``csrc/kernels/opus_sparse_mla_bwd``), per chunk of tokens (``num_chunks``):
+``sparse_mla_bwd`` runs one of two backends, picked per call as FMHA forward picks its OPUS kernels
+(an environment check in an eligibility predicate, falling through to the other backend):
+
+- sp3 (``aiter.ops.sparse_mla_bwd_asm``): gfx1250 B0 code objects built from sp3 sources
+  (``hsa/gfx1250/sparse_mla_bwd``), Q/K 576 only. A main kernel writes dq and adds dKV by fp32
+  atomics in one pass over each work item's KV rows; at H 64 / 32 / 16 / 12 a cost model of the
+  call's top-k, run on the device, can pick two kernels on pairs of items instead (never with
+  ``AITER_SPARSE_MLA_BWD_SPLIT=0``). The default on gfx1250 for every call that it takes
+  (``_can_impl_sparse_mla_bwd_asm``).
+- OPUS (below): gfx950, and gfx1250 for the calls that sp3 does not take, or for every call with
+  ``AITER_ENABLE_SPARSE_MLA_BWD_OPUS=1``.
+
+OPUS kernels (``csrc/kernels/opus_sparse_mla_bwd``), per chunk of tokens (``num_chunks``):
 
     dq           delta, then S / P / dP / dS and dQ per token; writes P and dS (bf16 records)
     csr          per KV row, the (token, slot) pairs that use it (transposition, or a radix sort)
@@ -56,8 +69,10 @@ import torch
 import torch.nn.functional as F
 
 from ...jit.core import AITER_ASM_DIR, compile_ops
+from ...jit.utils.asm_guard import is_gfx1250_asm_supported
 from ...jit.utils.build_targets import base_gfx_arch
 from ...jit.utils.chip_info import get_gfx
+from .. import sparse_mla_bwd_asm as sp3
 
 _NAME = "sparse_mla_bwd"
 _MODULES = {
@@ -1526,6 +1541,85 @@ def _sparse_mla_bwd_impl(
     return buf["dq"].view(-1, H, d_qk)[:T], dkv, d_sink
 
 
+def _can_impl_sparse_mla_bwd_asm(
+    q,
+    kv,
+    o,
+    do,
+    lse,
+    topk_indices,
+    kv_lora_rank,
+    qk_rope_head_dim,
+    attn_sink,
+    dkv_out,
+    dkv_full_fp32,
+    num_chunks,
+):
+    """Whether a call runs sp3, as FMHA forward's ``can_impl`` predicates pick its OPUS kernels: on
+    gfx1250 B0 unless AITER_ENABLE_SPARSE_MLA_BWD_OPUS is set, for the inputs that sp3 takes. It
+    checks the inputs first (ValueError, as on OPUS). Every other call runs OPUS."""
+    if int(os.environ.get("AITER_ENABLE_SPARSE_MLA_BWD_OPUS", "0")) != 0:
+        return False
+    if get_gfx() != "gfx1250" or not is_gfx1250_asm_supported():
+        return False
+    T, H, d_qk, _, TOPK, num_kv = _check_inputs(
+        q,
+        kv,
+        o,
+        do,
+        lse,
+        topk_indices,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        attn_sink,
+        dkv_out,
+        dkv_full_fp32,
+        num_chunks,
+    )
+    # OPUS's options; sp3 adds dKV into dkv_out in place by its atomics, and its pre-pass reads the
+    # top-k rows with a row stride of TOPK .. 2**28 - 1 (int offsets of 8 rows)
+    if d_qk != 576 or dkv_full_fp32 or num_chunks is not None:
+        return False
+    if dkv_out is not None and not dkv_out.is_contiguous():
+        return False
+    if not TOPK <= topk_indices.stride(0) < 2**28:
+        return False
+    return sp3.supports(T, H, TOPK, num_kv)
+
+
+def sparse_mla_bwd_prepass(
+    topk_indices: torch.Tensor, num_heads: int, num_kv: int
+) -> sp3.SparseMlaBwdPrepass:
+    """The row lists that sp3 builds from ``topk_indices``, built once for the calls that share it.
+
+    An interface option for frameworks whose layers share one indexer's top-k (GLM-5.2 and
+    later share one list across 4 layers), or whose speculative-decode draft steps reuse the
+    first step's top-k: build the lists once and pass the result as ``prepass=`` to each call,
+    which then runs them instead of building its own. The lists, and the choice of the kernels
+    that walk them, depend only on ``topk_indices``, the calls' head count ``num_heads`` and
+    their ``num_kv = kv.shape[0]``, so a call gives the same results with or without it. Calls
+    that run OPUS ignore it.
+
+    The result holds ``topk_indices`` and the ``_version`` it had. A call raises
+    ``ValueError`` when it gets the result with another top-k tensor, after ``topk_indices``
+    changed in place, or with another H or num_kv. Writes that torch doesn't count, such as a
+    kernel writing through ``data_ptr()``, go unnoticed. gfx1250 only.
+    """
+    arch = get_gfx()
+    if arch != "gfx1250":
+        raise NotImplementedError(f"{_NAME}: the pre-pass is gfx1250's, got {arch}")
+    if (
+        not topk_indices.is_cuda
+        or topk_indices.dtype != torch.int32
+        or topk_indices.ndim != 2
+    ):
+        raise ValueError(
+            f"{_NAME}: topk_indices must be a [T, TOPK] int32 GPU tensor, got "
+            f"{tuple(topk_indices.shape)} {topk_indices.dtype} on {topk_indices.device}"
+        )
+    return sp3.sparse_mla_bwd_prepass_asm(topk_indices, num_heads, num_kv)
+
+
 def sparse_mla_bwd(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -1541,10 +1635,21 @@ def sparse_mla_bwd(
     dkv_out: torch.Tensor | None = None,
     dkv_full_fp32: bool = False,
     num_chunks: int | None = None,
+    prepass: sp3.SparseMlaBwdPrepass | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Backward of sparse (top-k gathered) MLA attention where V may be narrower than Q/K.
 
     The arguments after ``softmax_scale`` are keyword-only, as in ``sparse_mla_fwd``.
+
+    Backends:
+        On gfx1250 B0 a call runs sp3 if it takes the inputs: Q/K 576, H in {8, 12, 16, 24, 32,
+        48, 64, 96}, T a multiple of 8, 4 and 2 tokens at H = 8, 16 and 32, q, dKV and the row
+        lists under 4 GiB, ``dkv_out`` None or contiguous, no ``dkv_full_fp32`` and no
+        ``num_chunks``; any other call runs OPUS. ``AITER_ENABLE_SPARSE_MLA_BWD_OPUS=1`` runs OPUS
+        for every call. gfx950 runs OPUS. The two give the same outputs up to rounding (see
+        Precision). ``AITER_SPARSE_MLA_BWD_SPLIT=0`` keeps sp3 on its one-kernel path;
+        ``AITER_OPUS_ASM_K1=0`` and ``AITER_OPUS_V2=0`` turn off OPUS's asm kernel 1 and its v2
+        dkv_partial on gfx1250.
 
     Args:
         q: [T, H, kv_lora_rank + qk_rope_head_dim] bf16. The queries of the forward.
@@ -1576,7 +1681,7 @@ def sparse_mla_bwd(
             context-parallel parts in fp32 before one cast.
         dkv_full_fp32: Keep the contribution of each (token, slot) to its KV row in float32
             as well (see Precision). It needs ``dkv_out``. It doubles the dKV workspace and
-            its memory traffic: the backward takes about 1.6x the time.
+            its memory traffic: the backward takes about 1.6x the time. A call with it runs OPUS.
         num_chunks: Passes over the tokens. The op splits the T tokens into ``num_chunks``
             chunks of near-equal size (at most T chunks) and runs its kernels one chunk at a
             time. None (the default) takes, with the compiled dq, the fewest chunks of at most
@@ -1594,7 +1699,10 @@ def sparse_mla_bwd(
             multiples of its persistent grid (a workgroup a CU) where every chunk keeps one and
             the limits allow, so a chunk can hold up to one grid more. More chunks save memory;
             fewer are faster. The chunking changes the order of the dKV sums across chunks, so
-            other counts give results that differ in the last bits.
+            other counts give results that differ in the last bits. A call with it runs OPUS.
+        prepass: Optional ``sparse_mla_bwd_prepass(topk_indices, H, num_kv)`` of this call's
+            ``topk_indices``: sp3 runs its lists instead of building them, with the same
+            results. OPUS ignores it.
 
     Returns:
         ``(dq, dkv, d_sink)``. ``dq`` is [T, H, D_qk] bf16. ``dkv`` has the shape and dtype
@@ -1602,10 +1710,15 @@ def sparse_mla_bwd(
         ``dkv`` is ``dkv_out``. ``d_sink`` is [H] float32, or None without a sink.
 
     Precision:
-        By default the op stores the contribution of each (token, slot) to its KV row as
+        By default OPUS stores the contribution of each (token, slot) to its KV row as
         bf16. Then it adds these contributions in float32. With ``dkv_full_fp32`` the
-        contributions stay float32, so dKV has no bf16 rounding before the output. In both
-        modes P and dS are bf16 operands of the bf16 MFMAs, as in other bf16 backwards.
+        contributions stay float32, so dKV has no bf16 rounding before the output. Its results
+        are bitwise the same from run to run. sp3 adds each contribution in float32 by atomics,
+        in no fixed order: dKV differs from run to run in the last bits of its float32 sum (below
+        1e-6 of its largest entry), so the bf16 dKV can differ by one unit in the last place. Its
+        dq and d_sink are bitwise the same from run to run, and dq does not depend on the order
+        of a token's top-k slots. In both backends P and dS are bf16 operands of the bf16 matrix
+        instructions, as in other bf16 backwards.
 
     Layouts:
         Strided views are accepted. ``q``, ``o``, ``do`` and ``lse`` are read in place with
@@ -1616,12 +1729,44 @@ def sparse_mla_bwd(
         contiguous. ``dkv_out`` is written in place: it must be viewable as [num_kv, D_qk] rows
         with one row stride, for example a column slice of a wider fp32 buffer. The last
         dimension of every tensor except ``lse`` must have stride 1, else ValueError. ``dq``
-        and a bf16 ``dkv`` are new contiguous tensors.
+        and a bf16 ``dkv`` are new contiguous tensors. sp3 copies strided ``q``, ``o``, ``do``,
+        ``lse`` and ``kv`` and reads ``topk_indices`` in place; a strided ``dkv_out`` runs OPUS.
 
     Limits:
         gfx950 and gfx1250. bf16 only. H <= 128 per call. The bf16 ``kv`` rows must stay under 4 GiB
-        (num_kv * D_qk * 2 < 2**32: 3,728,270 rows at D_qk 576, 4,194,303 at 512).
+        (num_kv * D_qk * 2 < 2**32: 3,728,270 rows at D_qk 576, 4,194,303 at 512). sp3's split path
+        takes extra workspace for its records: T * (TOPK + 64) * 256 bytes at H = 64 with an even T
+        (4.7 GB at T = 8,704 and TOPK = 2,048), T * (2 TOPK + 64) * 128 at H = 32 with T a
+        multiple of 4 (9.3 GB at T = 17,408), T * (4 TOPK + 64) * 64 at H = 16 with T a multiple
+        of 8 (18.4 GB at T = 34,816) and about T * (5 TOPK + 64) * 51.2 at H = 12 (17.3 GB at
+        T = 32,768); ``AITER_SPARSE_MLA_BWD_SPLIT=0`` turns that path off.
     """
+    if _can_impl_sparse_mla_bwd_asm(
+        q,
+        kv,
+        o,
+        do,
+        lse,
+        topk_indices,
+        kv_lora_rank,
+        qk_rope_head_dim,
+        attn_sink,
+        dkv_out,
+        dkv_full_fp32,
+        num_chunks,
+    ):
+        return sp3.sparse_mla_bwd_asm(
+            q,
+            kv,
+            o,
+            do,
+            lse,
+            topk_indices,
+            float(softmax_scale),
+            attn_sink=attn_sink,
+            dkv_out=dkv_out,
+            prepass=prepass,
+        )
     return _sparse_mla_bwd_impl(
         q,
         kv,
